@@ -6,7 +6,7 @@
 <meta name="description" content="Соберите расшифровки и записи в своём архиве. Ищите цитаты по словам и смыслу из любого MCP-клиента.">
 <meta property="og:title" content="Call Archive — поиск по записям встреч">
 <meta property="og:image" content="https://call-archive.pismenny.ru/cover.png">
-<link rel="icon" href="mark.svg"><link rel="stylesheet" href="style.css">
+<link rel="icon" href="mark.svg"><link rel="stylesheet" href="style.css?v=flow1">
 </head>
 <body>
 <header><a class="brand" href="./"><img src="mark.svg" width="40" height="40" alt="">Call Archive</a><a href="https://github.com/dapi/call-archive">GitHub ↗</a></header>
@@ -19,14 +19,36 @@
 <figure><img src="example.svg" width="600" height="492" alt="Пример поиска. На вопрос о дате запуска архив находит цитату из строк 18–19 встречи команды."><figcaption>Пример с вымышленными данными</figcaption></figure>
 </section>
 <section class="sources" id="sources">
-<h2>Какие записи можно добавить</h2>
-<p>В репозитории есть <a href="https://github.com/dapi/call-archive/tree/main/loaders">семь загрузчиков</a>. Проверьте записи одной командой и добавьте <code>--apply</code>, чтобы сохранить их в архив.</p>
+<h2>Семь источников, один архив</h2>
+<p>Загрузчики собирают записи и расшифровки в Call Archive. AI-агенты обращаются к архиву через MCP, чтобы найти встречу, прочитать нужный фрагмент и дать ссылку на источник.</p>
+<figure class="flow" aria-label="Как агенты получают сведения о звонках">
+  <ul class="channels">
+    <li>Zoom</li><li>Krisp</li><li>MyMeet</li><li>Telegram</li>
+    <li>Диктофон Apple</li><li>Выгрузки YouTube</li><li>Локальные файлы</li>
+  </ul>
+  <svg class="merge" aria-hidden="true" viewBox="0 0 120 308" preserveAspectRatio="none" fill="none" stroke="currentColor" stroke-width="2">
+    <path d="M0 22C60 22 40 154 94 154M0 66C60 66 40 154 94 154M0 110C60 110 40 154 94 154M0 154H117M0 198C60 198 40 154 94 154M0 242C60 242 40 154 94 154M0 286C60 286 40 154 94 154"/>
+    <path d="M107 147L117 154 107 161"/>
+  </svg>
+  <div class="hub">
+    <img src="mark.svg" width="60" height="60" alt="">
+    <strong>Call Archive</strong>
+    Записи и расшифровки
+  </div>
+  <div class="exchange">
+    <span>Запрос</span><strong>MCP</strong><span>Цитата и ссылка</span>
+  </div>
+  <div class="agents">
+    <strong>AI-агенты</strong>
+    <q>Когда мы решили запустить проект?</q>
+  </div>
+</figure>
 <div class="grid">
 <article><b>Онлайн-встречи</b><h3>Zoom, Krisp и MyMeet</h3><p>Импортируйте расшифровки встреч. Из Zoom и MyMeet можно также загрузить доступные записи.</p></article>
 <article><b>Голосовые заметки</b><h3>Диктофон Apple</h3><p>Добавьте записи с Mac. Если подключён сервис распознавания, запросите расшифровку с помощью <code>--asr</code>.</p></article>
 <article><b>Голосовые сообщения</b><h3>Telegram</h3><p>Через tgcli можно сохранить голосовые сообщения, видеосообщения и видео из «Избранного».</p></article>
 </div>
-<p class="manual">Ещё два модуля читают локальные файлы и подготовленные выгрузки YouTube с субтитрами. Загрузчики запускаются отдельно от Docker Compose, вручную или по расписанию.</p>
+<p class="manual"><a href="https://github.com/dapi/call-archive/tree/main/loaders">Настроить загрузчики ↗</a> · Запускайте их вручную или по расписанию. Для проверки выполните команду без <code>--apply</code>, для записи добавьте этот флаг.</p>
 </section>
 <section class="steps"><h2>От записи до цитаты</h2><div class="grid">
 <article><b>01</b><h3>Добавьте встречу</h3><p>Передайте готовый текст через <code>import_call</code>. К нему можно приложить аудио и видео. Для распознавания нужен отдельный ASR-сервис.</p></article>
