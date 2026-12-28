@@ -32,6 +32,7 @@ services:
       AWS_SECRET_ACCESS_KEY: ${STORAGE_PASSWORD:?Set STORAGE_PASSWORD}
       S3_ENDPOINT: http://storage:9000
       S3_BUCKET: recordings
+      ASR_URL: ${CALL_ARCHIVE_ASR_URL:-}
       CALL_ARCHIVE_TOKEN: ${CALL_ARCHIVE_TOKEN:?Set a random token of at least 32 characters}
     volumes:
       - ./compose/bootstrap.py:/app/compose/bootstrap.py:ro

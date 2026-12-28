@@ -45,6 +45,7 @@ jobs:
           docker compose up --wait --build
           python3 compose/smoke.py
           python3 scripts/check_readme.py
+          uv run --frozen python scripts/check_loaders.py
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             docker tag "$(docker compose images -q api)" call-archive:tested
             docker save call-archive:tested | gzip -1 > "$RUNNER_TEMP/api.tar.gz"

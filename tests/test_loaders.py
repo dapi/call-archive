@@ -1,0 +1,257 @@
+"""Synthetic source contracts only. Never invoke live providers or read personal folders."""
+
+import json
+import sqlite3
+from pathlib import Path
+
+import httpx
+import pytest
+
+from loaders import krisp, local, mymeet, telegram, voice_memos, youtube, zoom
+from loaders.__main__ import main, parse
+from loaders.common import download, submit
+
+STAMP = "2026-03-04T10:00:00Z"
+VTT = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello"
+WINDOW = ["--since", "2026-03-01", "--until", "2026-03-05"]
+
+
+def options(name, *extra):
+    return parse([name, "--scope", "demo", *map(str, extra)])
+
+
+def test_zoom_oauth_pages_and_cdn(monkeypatch):
+    monkeypatch.delenv("ZOOM_ACCESS_TOKEN", raising=False)
+    for var in ["ZOOM_ACCOUNT_ID", "ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET"]:
+        monkeypatch.setenv(var, "sample")
+    monkeypatch.setenv("ZOOM_DOWNLOAD_HOSTS", "cdn.example.org")
+
+    def reply(request):
+        if request.url.path == "/oauth/token":
+            assert request.headers["authorization"].startswith("Basic ")
+            return httpx.Response(200, json={"access_token": "sample"})
+        if request.url.host == "download.zoom.us":
+            assert "authorization" not in request.headers
+            return httpx.Response(302, headers={"Location": "https://cdn.example.org/test"})
+        if request.url.host == "cdn.example.org":
+            assert "authorization" not in request.headers
+            return httpx.Response(200, content=VTT)
+        assert request.headers["authorization"] == "Bearer sample"
+        if request.url.path == "/transcript":
+            return httpx.Response(302, headers={"Location": "https://download.zoom.us/test"})
+        if request.url.path == "/audio":
+            return httpx.Response(200, content=b"audio")
+        assert request.url.path == "/v2/accounts/me/recordings"
+        if "next_page_token" not in request.url.params:
+            return httpx.Response(200, json={"meetings": [], "next_page_token": "next"})
+        meeting = {
+            "uuid": "id/1=",
+            "start_time": STAMP,
+            "recording_files": [
+                {
+                    "id": "1",
+                    "recording_type": "audio_transcript",
+                    "status": "completed",
+                    "download_url": "https://zoom.us/transcript",
+                },
+                {
+                    "id": "2",
+                    "file_type": "M4A",
+                    "status": "completed",
+                    "download_url": "https://zoom.us/audio",
+                },
+                {"id": "3", "file_type": "MP4", "status": "processing"},
+            ],
+        }
+        return httpx.Response(200, json={"meetings": [meeting]})
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        (item,) = zoom.load(options("zoom", *WINDOW, "--media"), client)
+    assert item["native_id"] == "id/1="
+    assert [a["role"] for a in item["artifacts"]] == ["transcript", "audio"]
+    assert item["artifacts"][0]["text"].endswith("Hello")
+
+
+def test_krisp_sections_and_empty_page(monkeypatch):
+    def command(tool, *args):
+        if "search" in tool:
+            return json.dumps(
+                {"structuredContent": {"meetings": [{"meeting_id": "k1", "date": STAMP}]}}
+            )
+        doc = "# Summary\nPrivate\n## Transcript 1\nHello\n# Recording Download Link\nhttps://example.org"
+        return json.dumps({"structuredContent": {"results": [{"id": "k1", "document": doc}]}})
+
+    monkeypatch.setattr(krisp, "command", command)
+    (item,) = krisp.load(options("krisp", *WINDOW), None)
+    assert item["artifacts"][0]["text"] == "Hello"
+    monkeypatch.setattr(krisp, "command", lambda *a: '{"structuredContent":{"meetings":[]}}')
+    assert list(krisp.load(options("krisp", *WINDOW), None)) == []
+
+
+def test_mymeet_report_and_media(monkeypatch):
+    monkeypatch.setenv("MYMEET_API_KEY", "sample")
+    report = {
+        "meetingId": "a",
+        "date": STAMP,
+        "status": "processed",
+        "file_path": "https://storage.yandexcloud.net/example/movie.mp4?signature=private",
+        "chapters": [
+            {"transcript": [{"timestamp": "0:05", "speaker": {"speaker": "A"}, "text": "Hello"}]}
+        ],
+    }
+
+    def reply(request):
+        if request.url.host == "storage.yandexcloud.net":
+            assert "x-api-key" not in request.headers
+            return httpx.Response(200, content=b"movie")
+        assert request.headers["x-api-key"] == "sample"
+        if request.url.path.endswith("report"):
+            return httpx.Response(200, json={"followup_v2": report})
+        return httpx.Response(
+            200,
+            json={
+                "total": 2,
+                "followups": [{"id": "a", "status": "processed"}, {"id": "b", "status": "pending"}],
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        (item,) = mymeet.load(options("mymeet", "--media"), client)
+        assert item["artifacts"][0]["text"] == "[0:05] A: Hello"
+        assert item["artifacts"][1]["role"] == "video"
+        assert "signature" not in str(item)
+        report["meetingId"] = "other"
+        with pytest.raises(ValueError):
+            list(mymeet.load(options("mymeet"), client))
+
+
+def test_telegram_only_supported_media(monkeypatch):
+    monkeypatch.setenv("TGCLI_SAVED_MESSAGES_CHAT_ID", "123")
+    downloads = []
+
+    def invoke(args):
+        assert args[args.index("--chat") + 1] == "123"
+        if "list" in args:
+            return json.dumps(
+                {
+                    "messages": [
+                        {"messageId": i, "media": {"type": kind}, "date": STAMP}
+                        for i, kind in enumerate(["photo", "voice", "video_note"])
+                    ]
+                }
+            ).encode()
+        out = Path(args[-1])
+        downloads.append(out)
+        out.write_bytes(b"fixture")
+
+    monkeypatch.setattr(telegram, "run", invoke)
+    items = list(telegram.load(options("telegram"), None))
+    assert [i["artifacts"][0]["role"] for i in items] == ["audio", "video"]
+    assert all(not path.exists() for path in downloads)
+
+
+def test_voice_memos_read_only(tmp_path):
+    path = tmp_path / "CloudRecordings.db"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE ZCLOUDRECORDING(ZUNIQUEID,ZPATH,ZDATE)")
+    db.executemany(
+        "INSERT INTO ZCLOUDRECORDING VALUES(?,?,?)", [("a", "memo.m4a", 1), ("b", "pending.m4a", 2)]
+    )
+    db.commit()
+    db.close()
+    raw = path.read_bytes()
+    (tmp_path / "memo.m4a").write_bytes(b"audio")
+    (item,) = voice_memos.load(options("voice-memos", tmp_path), None)
+    assert item["recorded_at"] == "2001-01-01T00:00:01+00:00"
+    assert item["native_id"] == "a" and path.read_bytes() == raw
+
+
+def test_youtube_offline_export(tmp_path):
+    (tmp_path / "video.info.json").write_text('{"id":"abcdefghijk","title":"Test"}')
+    (tmp_path / "video.en.vtt").write_bytes(VTT)
+    (tmp_path / "video.mp4").write_bytes(b"video")
+    (item,) = youtube.load(options("youtube", tmp_path, "--media"), None)
+    assert [f["role"] for f in item["artifacts"]] == ["subtitles", "video"]
+
+
+def test_preview_is_offline_and_private(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "speech.txt"
+    path.write_text("hidden text")
+    args = [
+        "local",
+        "--id",
+        "x",
+        "--scope",
+        "demo",
+        "--title",
+        "hidden title",
+        "--recorded-at",
+        STAMP,
+        "--transcript",
+        str(path),
+    ]
+    monkeypatch.delenv("CALL_ARCHIVE_TOKEN", raising=False)
+    monkeypatch.setattr(
+        httpx.Client, "send", lambda *a, **kw: pytest.fail("Unexpected network access")
+    )
+    assert main(args) == 0
+    assert main(args + ["--apply"]) == 1
+    output = capsys.readouterr()
+    assert "preview 1" in output.out
+    assert "hidden" not in output.out + output.err
+
+
+def test_local_roundtrip(clients, tmp_path):
+    class API:
+        def post(self, operation, json):
+            return clients(1, operation, **json)
+
+    path = tmp_path / "note.txt"
+    path.write_text("Поставка во вторник.")
+    args = options(
+        "local",
+        "--id",
+        "42",
+        "--title",
+        "Test",
+        "--recorded-at",
+        STAMP,
+        "--transcript",
+        path,
+        "--project",
+        "a",
+        "--apply",
+    )
+    for _ in range(2):
+        submit(API(), args, next(local.load(args, None)))
+    assert clients(1, "list_calls").json()["total"] == 1
+    (hit,) = clients(1, "search_calls", query="поставка").json()["results"]
+    assert hit["key"] == "local/demo/42"
+    assert clients(1, "read_transcript", key=hit["uri"]).json()["text"] == path.read_text()
+
+
+def test_reject_unknown_redirect():
+    def reply(request):
+        assert request.url.host == "zoom.us"
+        return httpx.Response(302, headers={"location": "https://example.org/private"})
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client, pytest.raises(ValueError):
+        download(client, "https://zoom.us/file", lambda host: host == "zoom.us")
+
+
+def test_asr_replay_reuses_job(clients, monkeypatch):
+    monkeypatch.setattr("archive.media.upload", lambda stream, sha, size: {"key": sha})
+    jobs = []
+
+    class API:
+        def post(self, operation, json):
+            response = clients(1, operation, **json)
+            if operation == "retranscribe":
+                jobs.append(response.json()["job"])
+            return response
+
+    args = options("telegram", "--apply", "--asr", "--project", "a")
+    item = telegram.record("42", "Test", STAMP, [telegram.media(b"audio", "voice.ogg")])
+    for _ in range(2):
+        submit(API(), args, item)
+    assert len(jobs) == 2 and jobs[0] == jobs[1]
