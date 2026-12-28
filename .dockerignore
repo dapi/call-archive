@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!archive/
+!archive/*.py
+!archive/schema.sql
+archive/**/__pycache__/

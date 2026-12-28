@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" fill="none">
+<title>Call Archive</title>
+<rect width="96" height="96" rx="26" fill="#222341"/>
+<path d="M19 48v-9a29 29 0 0 1 58 0v9" stroke="#b1a3ff" stroke-width="7" stroke-linecap="round"/>
+<path d="M19 62v5a9 9 0 0 0 9 9h40a9 9 0 0 0 9-9v-5M33 53V38m15 22V28m15 25V38" stroke="#ff754d" stroke-width="8" stroke-linecap="round"/>
+</svg>

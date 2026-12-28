@@ -1,0 +1,103 @@
+CREATE TABLE IF NOT EXISTS meetings (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid()
+);
+CREATE TABLE IF NOT EXISTS calls (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    meeting_id uuid NOT NULL REFERENCES meetings,
+    authority text NOT NULL,
+    scope text NOT NULL,
+    native_id text NOT NULL,
+    source_key text NOT NULL UNIQUE,
+    recorded_at timestamptz,
+    original jsonb NOT NULL,
+    projects text[] NOT NULL DEFAULT '{}',
+    edits jsonb NOT NULL DEFAULT '{}',
+    revision integer NOT NULL DEFAULT 1,
+    preferred uuid,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE(authority, scope, native_id)
+);
+CREATE INDEX IF NOT EXISTS calls_by_date ON calls(recorded_at DESC NULLS LAST, id);
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS derived jsonb NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS calls_by_project ON calls USING gin(projects);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    call_id uuid NOT NULL REFERENCES calls,
+    role text NOT NULL,
+    name text NOT NULL,
+    sha256 text NOT NULL,
+    size bigint NOT NULL CHECK (size >= 0),
+    mime text NOT NULL,
+    body bytea,
+    content text,
+    locator jsonb,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK ((body IS NULL) <> (locator IS NULL)),
+    CHECK (body IS NULL OR (octet_length(body)=size AND encode(sha256(body),'hex')=sha256)),
+    UNIQUE(call_id,role,name,sha256)
+);
+CREATE TABLE IF NOT EXISTS chunks (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    artifact_id uuid NOT NULL REFERENCES artifacts,
+    offset_chars integer NOT NULL,
+    start_line integer NOT NULL,
+    end_line integer NOT NULL,
+    passage text NOT NULL,
+    lexemes tsvector GENERATED ALWAYS AS (to_tsvector('russian', passage)) STORED,
+    embedding vector(1024),
+    model text,
+    indexed_at timestamptz,
+    UNIQUE(artifact_id,offset_chars)
+);
+CREATE INDEX IF NOT EXISTS chunks_fts ON chunks USING gin(lexemes);
+CREATE INDEX IF NOT EXISTS chunks_unindexed ON chunks(id) WHERE embedding IS NULL;
+CREATE TABLE IF NOT EXISTS term_windows (
+    artifact_id uuid NOT NULL REFERENCES artifacts,
+    offset_chars integer NOT NULL,
+    length_chars integer NOT NULL,
+    length_terms integer NOT NULL,
+    frequencies jsonb NOT NULL,
+    PRIMARY KEY (artifact_id,offset_chars)
+);
+CREATE INDEX IF NOT EXISTS term_windows_lookup ON term_windows USING gin(frequencies);
+CREATE TABLE IF NOT EXISTS snapshots (
+    digest text PRIMARY KEY,
+    profile text NOT NULL,
+    projects jsonb NOT NULL,
+    manifest jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS legacy_paths (
+    path text NOT NULL,
+    artifact_id uuid NOT NULL REFERENCES artifacts,
+    snapshot text NOT NULL REFERENCES snapshots,
+    PRIMARY KEY (path,artifact_id,snapshot)
+);
+CREATE TABLE IF NOT EXISTS changes (
+    call_id uuid NOT NULL REFERENCES calls,
+    revision integer NOT NULL,
+    actor text NOT NULL,
+    change jsonb NOT NULL,
+    changed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (call_id,revision)
+);
+CREATE TABLE IF NOT EXISTS operations (
+    actor text NOT NULL,
+    operation_id text NOT NULL,
+    fingerprint text NOT NULL,
+    call_id uuid REFERENCES calls,
+    result jsonb,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(actor,operation_id)
+);
+CREATE TABLE IF NOT EXISTS asr_jobs (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    media_id uuid NOT NULL REFERENCES artifacts,
+    actor text NOT NULL,
+    state text NOT NULL DEFAULT 'pending',
+    attempts integer NOT NULL DEFAULT 0,
+    retry_at timestamptz NOT NULL DEFAULT now(),
+    lease uuid,
+    created_at timestamptz NOT NULL DEFAULT now()
+);

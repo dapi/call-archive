@@ -1,0 +1,22 @@
+[project]
+name = "call-archive"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "boto3>=1.37,<2",
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "mcp>=1.12,<2",
+    "psycopg[binary,pool]>=3.2,<4",
+    "pyyaml>=6,<7",
+    "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.11"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

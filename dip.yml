@@ -1,0 +1,16 @@
+version: "8.2"
+compose:
+  files: [compose.yaml]
+interaction:
+  start:
+    description: Запустить архив и дождаться готовности
+    command: docker compose up --build --wait
+  down:
+    description: Остановить сервисы и сохранить тома
+    command: docker compose down
+  test:
+    description: Проверить импорт, поиск и медиа на синтетической записи
+    command: python3 compose/smoke.py
+  mcp:
+    description: Подключить MCP по stdio
+    command: docker compose exec -T -e CALL_ARCHIVE_URL=http://127.0.0.1:8080 api /app/.venv/bin/python -m archive.mcp
