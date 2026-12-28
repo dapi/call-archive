@@ -29,10 +29,14 @@ jobs:
           python-version: '3.13'
       - run: uv sync --locked
       - run: uv run ruff check .
-      - run: uv run pytest -q
+      - name: Run PostgreSQL tests
+        run: uv run pytest -q --junitxml=reports/tests.xml
         env:
           TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/archive_test
-      - name: Smoke test local stack
+      - name: Require passing tests for every documented use case
+        run: python3 scripts/check_use_cases.py reports/tests.xml
+      - name: Smoke test local stack and replay README
+        shell: bash
         run: |
           export DB_PASSWORD=$(openssl rand -hex 32)
           export STORAGE_PASSWORD=$(openssl rand -hex 32)
@@ -40,6 +44,19 @@ jobs:
           trap 'docker compose down -v' EXIT
           docker compose up --wait --build
           python3 compose/smoke.py
+          python3 scripts/check_readme.py
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            docker tag "$(docker compose images -q api)" call-archive:tested
+            docker save call-archive:tested | gzip -1 > "$RUNNER_TEMP/api.tar.gz"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: tested-api
+          path: ${{ runner.temp }}/api.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
   publish:
     needs: test
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -48,16 +65,17 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          persist-credentials: false
+          name: tested-api
+      - run: docker load -i api.tar.gz
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+      - name: Publish tested image to GHCR
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
+          docker tag call-archive:tested "$image"
+          docker push "$image"

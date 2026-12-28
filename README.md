@@ -45,6 +45,66 @@ python3 compose/smoke.py
 
 С [Dip](https://github.com/bibendi/dip) в том же окружении доступны `dip start`, `dip test`, `dip mcp` и `dip down`.
 
+<a id="example"></a>
+## Как добавить запись и найти цитату
+
+В том же терминале запустите пример ниже. Он передаёт готовую расшифровку в локальный API, ищет решение по слову «поставка» и открывает найденную версию по ссылке. Нужен только Python 3.
+
+Чтобы приложить звук, перед запуском укажите путь к небольшому WAV-файлу через `export DEMO_WAV="./meeting.wav"`. Без этой переменной сохранится только текст. Для своей встречи замените текст и идентификаторы, а в поиске укажите слово из её расшифровки.
+
+<!-- example:import-search -->
+```bash
+python3 - <<'PYTHON'
+import base64, json, os, urllib.request
+from pathlib import Path
+
+api = "http://127.0.0.1:" + os.getenv("ARCHIVE_PORT", "8080") + "/v1/"
+auth = {"Authorization": "Bearer " + os.environ["CALL_ARCHIVE_TOKEN"]}
+
+def call(operation, **data):
+    request = urllib.request.Request(
+        api + operation, data=json.dumps(data).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+files = [{"name": "notes.txt", "role": "transcript", "text": "Поставка во вторник."}]
+if os.getenv("DEMO_WAV"):
+    audio = Path(os.environ["DEMO_WAV"]).read_bytes()
+    files.append({"name": "meeting.wav", "role": "audio", "mime": "audio/wav",
+                  "base64_data": base64.b64encode(audio).decode()})
+
+saved = call("import_call", authority="workshop", native_id="meeting-42",
+             operation_id="meeting-42-v1", title="План поставки", artifacts=files)
+print("Карточка", saved["call_id"])
+
+hits = call("search_calls", query="поставка", source="workshop")["results"]
+hit = next(row for row in hits if row["call_id"] == saved["call_id"])
+quote = call("read_transcript", key=hit["uri"])
+print(hit["uri"])
+print(quote["text"])
+
+if os.getenv("DEMO_WAV"):
+    card = call("get_call", key=saved["call_id"])
+    item = next(a for a in card["artifacts"] if a["role"] == "audio")
+    url = api + f"media/{card['id']}/{item['id']}"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=auth), timeout=30) as reply:
+        assert reply.read() == audio
+    print("WAV совпадает с оригиналом")
+PYTHON
+```
+
+Пример результата
+
+```text
+Карточка <идентификатор звонка>
+archive://<идентификатор звонка>/<версия>#L1-L1
+Поставка во вторник.
+```
+
+Текст и история версий попадают в PostgreSQL, звук — в S3. Для повторной отправки того же запроса сохраните `operation_id`. При изменении текста или добавлении файла используйте новый ключ операции, например `meeting-42-v2`. Чтобы исправленный текст стал основным, передайте `preferred="notes.txt"`. Для другой встречи смените также `native_id`. Поиск по словам работает без внешних моделей.
+
 ## Подключение ассистента
 
 В настройках MCP укажите рабочий каталог проекта, команду `docker` и аргументы из строки ниже. Процесс должен наследовать переменные запуска. Один локальный профиль имеет доступ ко всему тестовому архиву.
@@ -55,8 +115,21 @@ docker compose exec -T -e CALL_ARCHIVE_URL=http://127.0.0.1:8080 api /app/.venv/
 
 Попробуйте запрос «Найди встречу про четверг и покажи исходную цитату». Для поиска используйте `search_calls`, затем `read_transcript` с версией и диапазоном строк. Для новой записи передайте уникальный `operation_id`, источник `authority`, идентификатор `native_id` и массив `artifacts` по [примеру](compose/smoke.py).
 
+<a id="checks"></a>
+## Сценарии и проверки
+
+[Шесть сценариев использования](memory-bank/use-cases/README.md) описывают импорт, поиск, версии, доступ, правки и объединение встреч. Для запуска укажите `TEST_DATABASE_URL` одноразовой PostgreSQL с pgvector и именем **archive_test**. Тесты очищают таблицы в этой базе.
+
+```bash
+uv sync --locked
+uv run pytest -q --junitxml=reports/tests.xml
+python3 scripts/check_use_cases.py reports/tests.xml
+```
+
+На отдельном тестовом стеке Compose запустите `python3 scripts/check_readme.py`. Он дважды выполнит пример с синтетическим WAV и сверит ссылки, текст и байты скачанного аудио.
+
 ## Разработка и выпуск
 
-`uv sync --locked` устанавливает зависимости. Для `uv run pytest` задайте `TEST_DATABASE_URL` на отдельную одноразовую базу **archive_test** с pgvector. Тесты очищают таблицы. CI запускает Ruff, тесты PostgreSQL и полный цикл Compose. После успешной проверки тега `v*` публикуется образ API `ghcr.io/dapi/call-archive:<тег>`.
+CI проверяет Ruff, тесты PostgreSQL, соответствие сценариев результатам pytest и пример README на чистом стеке Compose. При отправке тега `v*` после всех проверок CI передаёт протестированный образ API без повторной сборки в задание публикации на `ghcr.io/dapi/call-archive:<тег>`.
 
 Для самостоятельного развёртывания образа нужны `DATABASE_URL`, `IDENTITIES` (JSON-массив [профилей](archive/models.py)), `S3_ENDPOINT`, `S3_BUCKET` с включённым версионированием и учётные данные AWS SDK. В базе предварительно выполните `CREATE EXTENSION IF NOT EXISTS vector`. Используйте отдельную роль с доступом только к выделенному бакету. Пример Compose рассчитан на локальную разработку. Не выставляйте его в интернет.

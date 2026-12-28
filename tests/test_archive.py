@@ -1,49 +1,11 @@
 import json
 import os
-import secrets
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
-import psycopg
 import pytest
-from fastapi.testclient import TestClient
 
 from archive import search
 from archive.api import app
-
-
-@pytest.fixture()
-def clients(monkeypatch):
-    url = os.environ.get("TEST_DATABASE_URL")
-    if not url:
-        pytest.skip("Set TEST_DATABASE_URL for a disposable archive_test database")
-    with psycopg.connect(url) as db:
-        assert db.info.dbname == "archive_test"
-        db.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        db.execute(Path("archive/schema.sql").read_text())
-        db.execute("TRUNCATE meetings,operations,asr_jobs CASCADE")
-    monkeypatch.setenv("DATABASE_URL", url)
-    users = [
-        {
-            "actor": name,
-            "token": secrets.token_urlsafe(32),
-            "projects": projects,
-            "personal": not projects,
-            "permissions": ["read", "edit", "import", "asr"] + ([] if projects else ["migrate"]),
-        }
-        for name, projects in [("owner", []), ("alpha", ["a"]), ("beta", ["b"])]
-    ]
-    monkeypatch.setenv("IDENTITIES", json.dumps(users))
-    monkeypatch.delenv("JINA_URL", raising=False)
-    with TestClient(app) as client:
-
-        def call(actor, op, **kwargs):
-            headers = {"Authorization": "Bearer " + users[actor]["token"]}
-            if op.startswith(("original/", "media/")):
-                return client.get("/v1/" + op, headers=headers)
-            return client.post("/v1/" + op, json=kwargs, headers=headers)
-
-        yield call
 
 
 def source(num=1):
