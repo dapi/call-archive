@@ -38,8 +38,8 @@ def load(args, client):
         if before == len(seen):
             raise ValueError("Repeated Krisp page")
         ids = list(selected)
-        for start in range(0, len(ids), 20):
-            batch = ids[start : start + 20]
+        for start in range(0, len(ids), 3):
+            batch = ids[start : start + 3]
             tool = "krisp-get-multiple-documents"
             try:
                 results = json.loads(command(tool, "--ids", ",".join(batch)))["structuredContent"][
@@ -55,15 +55,20 @@ def load(args, client):
                 if key not in batch:
                     raise ValueError("Unexpected Krisp ID")
                 doc = row.get("document") or ""
-                section = re.split(r"(?m)^## Transcript(?: +\d+)?[ \t]*\r?$", doc, maxsplit=1)
-                if len(section) == 1:
+                section = re.search(r"(?m)^## Transcript(?: +\d+)?[ \t]*\r?$", doc)
+                if not section:
                     continue
-                text = re.split(r"(?m)^# Recording Download Link\s*$", section[1], maxsplit=1)[
-                    0
-                ].strip()
-                if text:
+                text = re.split(
+                    r"(?m)^# Recording Download Link\s*$", doc[section.start() :], maxsplit=1
+                )[0].rstrip()
+                if "\n" in text:
                     meeting = selected[key]
-                    yield record(key, meeting.get("name"), meeting["date"], [text_file(text)])
+                    yield record(
+                        key,
+                        meeting.get("name"),
+                        meeting["date"],
+                        [text_file(text + "\n", "transcript.md")],
+                    )
         if len(page) < 50 or all(m["date"][:10] < str(args.since) for m in page):
             return
     raise ValueError("Krisp page limit")

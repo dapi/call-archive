@@ -68,8 +68,9 @@ def test_zoom_oauth_pages_and_cdn(monkeypatch):
     with httpx.Client(transport=httpx.MockTransport(reply)) as client:
         (item,) = zoom.load(options("zoom", *WINDOW, "--media"), client)
     assert item["native_id"] == "id/1="
-    assert [a["role"] for a in item["artifacts"]] == ["transcript", "audio"]
-    assert item["artifacts"][0]["text"].endswith("Hello")
+    assert [a["role"] for a in item["artifacts"]] == ["transcript", "subtitles", "audio"]
+    assert item["artifacts"][0]["text"].endswith("Hello\n")
+    assert item["artifacts"][1]["text"].encode() == VTT
 
 
 def test_krisp_sections_and_empty_page(monkeypatch):
@@ -83,7 +84,7 @@ def test_krisp_sections_and_empty_page(monkeypatch):
 
     monkeypatch.setattr(krisp, "command", command)
     (item,) = krisp.load(options("krisp", *WINDOW), None)
-    assert item["artifacts"][0]["text"] == "Hello"
+    assert item["artifacts"][0]["text"] == "## Transcript 1\nHello\n"
     monkeypatch.setattr(krisp, "command", lambda *a: '{"structuredContent":{"meetings":[]}}')
     assert list(krisp.load(options("krisp", *WINDOW), None)) == []
 
@@ -117,9 +118,16 @@ def test_mymeet_report_and_media(monkeypatch):
 
     with httpx.Client(transport=httpx.MockTransport(reply)) as client:
         (item,) = mymeet.load(options("mymeet", "--media"), client)
-        assert item["artifacts"][0]["text"] == "[0:05] A: Hello"
+        assert item["artifacts"][0]["text"] == "[0:05] A: Hello\n"
         assert item["artifacts"][1]["role"] == "video"
         assert "signature" not in str(item)
+        report["date"] = "Wed, 04 Mar 2026 10:00:00 GMT"
+        assert (
+            next(mymeet.load(options("mymeet"), client))["recorded_at"]
+            == "2026-03-04T10:00:00+00:00"
+        )
+        report["date"] = STAMP[:-1]
+        assert next(mymeet.load(options("mymeet"), client))["recorded_at"] is None
         report["meetingId"] = "other"
         with pytest.raises(ValueError):
             list(mymeet.load(options("mymeet"), client))

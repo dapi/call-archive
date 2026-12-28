@@ -1,8 +1,8 @@
 """Exercise the CLI against an isolated, freshly started Compose stack."""
 
+import json
 import os
 import subprocess
-import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -28,9 +28,8 @@ with (
     note = wav.with_suffix(".txt")
     note.write_text("Репетиция в субботу.")
     command = [
-        sys.executable,
-        "-m",
-        "loaders",
+        "call-archive",
+        "import",
         "local",
         "--scope",
         "demo",
@@ -58,4 +57,13 @@ with (
     assert (
         api.get(f"media/{card['id']}/{audio['id']}").raise_for_status().content == wav.read_bytes()
     )
+
+    def cli(*args):
+        return json.loads(subprocess.check_output(["call-archive", *args], timeout=30))
+
+    assert cli("list", "--source", "local")["total"] == 1
+    (result,) = cli("search", "репетиция", "--source", "local")["results"]
+    assert cli("read", result["uri"])["text"] == note.read_text()
+    assert cli("get", result["call_id"])["id"] == card["id"]
+    assert cli("media", card["id"], audio["id"])
     print("Loader replay, transcript search and WAV round trip passed")

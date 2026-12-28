@@ -52,6 +52,20 @@ python3 compose/smoke.py
 
 С [Dip](https://github.com/bibendi/dip) в том же окружении доступны `dip start`, `dip test`, `dip mcp` и `dip down`.
 
+## CLI и навык для агентов
+
+В корне проекта выполните `uv sync --locked`. В том же окружении передайте `CALL_ARCHIVE_TOKEN` через менеджер секретов. По умолчанию CLI обращается к локальному API Compose. Для удалённого архива укажите `CALL_ARCHIVE_URL` вида `https://archive.example.org`.
+
+```bash
+uv run --frozen call-archive list --limit 5
+uv run --frozen call-archive search "поставка" --source workshop
+uv run --frozen call-archive import zoom --scope team --limit 5
+```
+
+Поиск возвращает JSON. Скопируйте значение `uri` из результата и передайте его в кавычках команде `uv run --frozen call-archive read "$URI"`, где `URI` — переменная с этой ссылкой. Список команд доступен через `uv run --frozen call-archive --help`. Импорт без `--apply` только проверяет данные.
+
+Для агента подключите MCP по инструкции ниже и скопируйте каталог [skills/call-archive](skills/call-archive/SKILL.md) в каталог навыков клиента. Например, для Codex используйте `~/.agents/skills/call-archive/`. Если навык уже установлен, сначала сравните настройки. Права определяет токен API.
+
 ## Загрузка из источников
 
 Поддерживаются Zoom, Krisp, MyMeet, Telegram, Диктофон Apple, локальные файлы и подготовленные выгрузки YouTube. [Настройка каждого источника и примеры команд](loaders/README.md).

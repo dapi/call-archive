@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import timedelta
 
 from .common import download, media, record, text_file
@@ -65,13 +66,31 @@ def load(args, client):
             if f.get("file_size") and len(data) != int(f["file_size"]):
                 raise ValueError("Incomplete Zoom file")
             if speech:
-                vtt = data.decode("utf-8-sig").strip()
+                vtt = data.decode("utf-8-sig")
                 if not vtt.startswith("WEBVTT") or " --> " not in vtt:
                     raise ValueError("Invalid Zoom transcript")
-                parts.append(vtt)
+                cues = []
+                for block in re.split(r"\n[ \t]*\n", vtt.replace("\r\n", "\n").replace("\r", "\n")):
+                    lines = block.splitlines()
+                    if not lines or lines[0].startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
+                        continue
+                    for i, line in enumerate(lines[:2]):
+                        if " --> " in line and len(lines) > i + 1:
+                            cues.append("\n".join(lines[i:]))
+                            break
+                if not cues:
+                    raise ValueError("Missing Zoom cues")
+                parts.append("\n\n".join(cues) + "\n")
+                files.append(
+                    dict(
+                        text_file(vtt, f"subtitles-{f['id']}.vtt"),
+                        role="subtitles",
+                        mime="text/vtt",
+                    )
+                )
             else:
                 files.append(media(data, f"{f['id']}.{kind}"))
         if parts:
-            files.insert(0, text_file("\n\n".join(parts)))
+            files.insert(0, text_file("# Zoom transcript\n\n" + "\n".join(parts), "transcript.md"))
         if files:
             yield record(meeting["uuid"], meeting.get("topic"), meeting["start_time"], files)

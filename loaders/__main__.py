@@ -9,6 +9,8 @@ from pathlib import Path
 
 import httpx
 
+from archive.cli import archive_url
+
 from . import krisp, local, mymeet, telegram, voice_memos, youtube, zoom
 from .common import submit
 
@@ -75,22 +77,13 @@ def main(argv=None):
         return 1
     count = 0
     try:
-        url = httpx.URL(
-            os.getenv("CALL_ARCHIVE_URL", "http://127.0.0.1:" + os.getenv("ARCHIVE_PORT", "8080"))
-        )
-        if (
-            url.scheme != "https"
-            and not (url.scheme == "http" and url.host in ("localhost", "127.0.0.1", "::1"))
-        ) or url.userinfo:
-            raise ValueError("Require HTTPS or loopback")
+        url = archive_url()
         headers = (
             {"Authorization": "Bearer " + os.environ["CALL_ARCHIVE_TOKEN"]} if args.apply else {}
         )
         with (
             httpx.Client(timeout=120, trust_env=False) as provider,
-            httpx.Client(
-                base_url=url.join("/v1/"), headers=headers, timeout=180, trust_env=False
-            ) as api,
+            httpx.Client(base_url=url, headers=headers, timeout=180, trust_env=False) as api,
         ):
             items = SOURCES[args.source].load(args, provider)
             offset = 0 if args.source == "telegram" else args.offset

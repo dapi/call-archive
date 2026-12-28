@@ -1,4 +1,6 @@
 import os
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
@@ -37,7 +39,7 @@ def load(args, client):
                 for s in chapter["transcript"]
                 if s["text"].strip()
             ]
-            files = [text_file("\n\n".join(lines))] if lines else []
+            files = [text_file("\n\n".join(lines) + "\n")] if lines else []
             if args.media and report.get("file_path"):
                 url = report["file_path"]
                 data = download(client, url, lambda host: host == "storage.yandexcloud.net")
@@ -45,7 +47,15 @@ def load(args, client):
                     media(data, "recording" + PurePosixPath(urlsplit(url).path).suffix.lower())
                 )
             if files:
-                yield record(key, report.get("name"), report.get("date"), files)
+                stamp = report.get("date")
+                # A wall-clock value without an offset cannot identify an instant.
+                if isinstance(stamp, str):
+                    try:
+                        date = datetime.fromisoformat(stamp)
+                    except ValueError:
+                        date = parsedate_to_datetime(stamp)
+                    stamp = date.isoformat() if date.tzinfo else None
+                yield record(key, report.get("name"), stamp, files)
         if len(seen) >= batch["total"]:
             return
         if before == len(seen):
