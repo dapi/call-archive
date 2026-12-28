@@ -8,6 +8,13 @@
 
 ![Пример поиска по вымышленной встрече](docs/cover.png)
 
+## Семь источников, один архив
+
+<picture>
+  <source media="(max-width: 700px)" srcset="docs/flow-mobile.png">
+  <img src="docs/flow.png" alt="Записи из Zoom, Krisp, MyMeet, Telegram, Диктофона Apple, выгрузок YouTube и локальных файлов поступают в Call Archive. AI-агенты через MCP задают вопросы и получают цитаты со ссылками на встречи.">
+</picture>
+
 ## Архитектура
 
 ```mermaid
