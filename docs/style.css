@@ -12,3 +12,5 @@ p{color:#51516b;max-width:640px}figure{margin:0}figure img{display:block;width:1
 .button:hover{background:#403a70;text-decoration:none}.grid{grid-template-columns:repeat(3,1fr);align-items:start;margin-top:52px}
 h3{font-size:25px}article p{font-size:17px;margin-bottom:0}code{font-size:.92em;color:#53409e}
 @media(max-width:780px){.hero,.grid{grid-template-columns:1fr;gap:36px}h1{font-size:clamp(44px,11vw,70px)}.brand{font-size:19px}footer{font-size:13px}.grid{margin-top:36px}figure{max-width:550px}}
+
+.sources{border-bottom:1px solid #dcdbe2}.sources>p{max-width:780px}.sources .manual{margin:40px 0 0;font-size:16px}
