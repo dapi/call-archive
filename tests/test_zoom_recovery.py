@@ -300,7 +300,8 @@ def replay(tmp_path, monkeypatch):
     saved = set()
     requests = []
 
-    def run(*pages, end=20, overlap=2, fail=False, scope="demo"):
+    def run(*pages, end=20, overlap=2, fail=False, scope="demo", repairs=None):
+        args.repairs = zoom.blank_id_repairs(repairs) if repairs else None
         responses = iter(pages)
 
         def handle(request):
@@ -355,6 +356,22 @@ def test_token_without_total_requires_another_meeting_after_restart(replay):
     retry = run(page(*rows))
     assert retry.error == "range_unavailable" and retry.checked_until == "2026-03-03"
     assert run(first, page(meeting("last", "a"), total_records=301)).error is None
+    assert saved == {("last", "a.m4a")}
+
+
+@pytest.mark.parametrize("size", [0, 300])
+def test_token_outweighs_an_exhausted_total_across_restarts(replay, size):
+    run, saved, requests, _ = replay
+    rows = [meeting(f"m-{i}") for i in range(size)]
+    first = page(*rows, next_page_token="more")
+    assert run(first, 503).error == "range_unavailable"
+    assert len(requests) == 1  # The contradiction is already on the first page.
+    retry = run(page(*rows))
+    assert retry.error == "range_unavailable" and retry.checked_until == "2026-03-03"
+    last = meeting("last", "a")
+    assert (
+        run(dict(first, total_records=size + 1), page(last, total_records=size + 1)).error is None
+    )
     assert saved == {("last", "a.m4a")}
 
 
@@ -460,11 +477,15 @@ def test_repair_conflicting_formats_by_verified_id(replay, case):
     else:
         other = meeting("A", "a")
         other["recording_files"][0]["file_type"] = "MP4"
-        assert run(page(meeting("A", "a"), next_page_token="next"), page(other)).error
-    assert run(page(meeting("A", "b", "c"))).error == "range_unavailable"
-    assert run(page(fixed), fail=True).error == "submission:ConnectionError"
+        first = page(meeting("A", "a"), total_records=2, next_page_token="next")
+        assert run(first, page(other, total_records=2)).error == "range_unavailable"
+        # The first page promised another meeting. The duplicate UUID cannot fill it.
+        assert run(page(fixed)).error == "range_unavailable"
+    peers = [meeting("B")] if case == "pages" else []
+    assert run(page(meeting("A", "b", "c"), *peers)).error == "range_unavailable"
+    assert run(page(fixed, *peers), fail=True).error == "submission:ConnectionError"
     assert run(page()).error == "range_unavailable"
-    assert run(page(fixed)).error is None
+    assert run(page(fixed, *peers)).error is None
     assert ("A", "a.mp4") in saved
 
 
@@ -563,7 +584,42 @@ def test_legacy_repair_rejects_valid_ids_and_ambiguous_aliases():
         with pytest.raises(ValueError):
             zoom.blank_id_repairs([dict(entry, old_name=name)])
     with pytest.raises(ValueError):
-        zoom.blank_id_repairs([entry, dict(entry, old_name=" padded .mp4", id="another")])
+        zoom.blank_id_repairs([entry, dict(entry, id="another")])
+    with pytest.raises(ValueError):
+        zoom.blank_id_repairs([entry, dict(entry, old_name=" other .mp4")])
+
+
+@pytest.mark.parametrize("legacy_id", ["   ", " padded "])
+@pytest.mark.parametrize("marker", ["names", "shared", "both"])
+@pytest.mark.parametrize("same_target", [False, True])
+def test_legacy_formats_require_all_mapped_files(replay, legacy_id, marker, same_target):
+    run, saved, _, state = replay
+    names = [legacy_id + ".m4a", legacy_id + ".mp4"]
+    keys = names.copy() if marker != "shared" else []
+    if marker != "names":
+        keys.append("\0" + legacy_id)
+    with sqlite3.connect(state) as db:
+        db.executemany(
+            "INSERT INTO pending_submissions VALUES ('zoom','demo',?)",
+            [(_file_hash("A", key),) for key in keys],
+        )
+    repairs = [
+        {"uuid": "A", "old_name": names[0], "id": "first"},
+        {"uuid": "A", "old_name": names[1], "id": "first" if same_target else "second"},
+    ]
+    full = meeting("A", "first")
+    if not same_target:
+        assert run(page(full), repairs=repairs).error == "range_unavailable"
+        full = meeting("A", "first", "second")
+        full["recording_files"][1]["file_type"] = "MP4"
+    if marker != "shared":
+        assert run(page(full), repairs=repairs[:1]).error == "range_unavailable"
+    assert run(page(full), repairs=repairs, fail=True).error == "submission:ConnectionError"
+    assert run(page(full)).error == "range_unavailable"
+    assert run(page(full), repairs=repairs).error is None
+    assert ("A", "first.m4a") in saved
+    if not same_target:
+        assert ("A", "second.mp4") in saved
 
 
 @pytest.mark.parametrize(

@@ -76,12 +76,12 @@ def _observe_page(rows, inventory, start, until, matches, total, on_page, *, has
             new_ids.add(native)
     # Keep only evidence for our dates when the response covers another range.
     reported = total if matches else None
-    # A continuation token promises at least one more meeting, even when
-    # the total is only returned on a later page that we may never receive.
+    # A token is independent evidence of another meeting. Persist that
+    # lower bound before rejecting a contradictory total on this very page.
     observed_count = len(inventory) + len(new_ids) + unknown
+    if matches and has_more:
+        observed_count += 1
     minimum = max(reported or 0, observed_count)
-    if matches and reported is None and has_more:
-        minimum += 1
     on_page(
         observed,
         window=(start, until),
@@ -139,7 +139,7 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False, on_page=N
                     if not _identifier(identity) or identity in inventory:
                         raise RangeUnavailable
                     inventory[identity] = meeting
-                if expected is not None and len(inventory) > expected:
+                if token and expected is not None and len(inventory) >= expected:
                     raise RangeUnavailable
                 if not token and (
                     expected is None or len(inventory) != expected or (seen and not rows)
@@ -229,7 +229,7 @@ def blank_id_repairs(entries):
     if not isinstance(entries, list) or not entries:
         raise ValueError("Expected a nonempty list")
     repairs = {}
-    seen = set()
+    targets = {}
     for entry in entries:
         native, old, new = entry["uuid"], entry["old_name"], entry["id"]
         if not _identifier(native) or not _identifier(new) or not isinstance(old, str):
@@ -240,11 +240,13 @@ def blank_id_repairs(entries):
         legacy_id = match[1] or match[2]
         if legacy_id == legacy_id.strip():
             raise ValueError("Expected whitespace around a legacy Zoom ID")
-        if (native, new) in repairs or (native, legacy_id) in seen:
+        # Earlier versions stored either exact names or one shared ID marker.
+        # Distinct formats of the same ID may have separate replacements.
+        group = repairs.setdefault(native, {}).setdefault(legacy_id, {})
+        if old in group or targets.get((native, new), legacy_id) != legacy_id:
             raise ValueError("Ambiguous Zoom replacement")
-        seen.add((native, legacy_id))
-        # A duplicate ID was stored as a type-independent NUL marker.
-        repairs[native, new] = (old, "\0" + legacy_id)
+        targets[native, new] = legacy_id
+        group[old] = new
     return repairs
 
 
@@ -283,12 +285,16 @@ def _remember_files(
             complete.append((native, len(recordings)))
             # Only a successfully verified selection may reconcile conflicting
             # formats, including old filename hashes and the ID-only marker.
+            if repairs:
+                for legacy_id, group in repairs.get(native, {}).items():
+                    # No single format can clear the shared marker when the
+                    # operator has specified several replacement files.
+                    if selected.issuperset(group.values()):
+                        resolved.extend((native, old) for old in group)
+                        resolved.append((native, "\0" + legacy_id))
             for ident in selected:
                 # Legacy checkpoints keyed unidentified files by exact dates.
                 resolved.append((f"\0{window[0]}/{window[1]}", ident))
-                if repairs:
-                    for old in repairs.get((native, ident), ()):
-                        resolved.append((native, old))
                 for alias in (
                     f"{ident}.m4a",
                     f"{ident}.mp4",
