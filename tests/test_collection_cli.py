@@ -1,8 +1,11 @@
 """Zoom checkpoint wiring over in-memory HTTP transports only."""
 
+import base64
 import hashlib
 import json
 from datetime import UTC, date, datetime, timedelta
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -32,7 +35,10 @@ def test_regular_cli_refuses_partial_scan(extra):
     assert exc.value.code == 2
 
 
-def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("base64_mode", [False, True], ids=["stream", "base64"])
+def test_zoom_regular_cli_pages_then_reports_blocked_range(
+    tmp_path, monkeypatch, capsys, base64_mode
+):
     today = datetime.now(UTC).date()
     day = today - timedelta(days=1)
     state = tmp_path / "state.sqlite"
@@ -41,6 +47,13 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
     cards = {}
     operations = {}
     fail_page = True
+    body = b"synthetic media"
+    sha = hashlib.sha256(body).hexdigest()
+    uploads = []
+    fail_upload = True
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    monkeypatch.setattr(zoom, "TemporaryDirectory", lambda: TemporaryDirectory(dir=spool))
 
     def handler(request):
         requests.append(request.url)
@@ -61,6 +74,7 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
                             {
                                 "id": "1",
                                 "file_type": "M4A",
+                                "file_size": len(body),
                                 "status": "completed",
                                 "download_url": "https://zoom.us/synthetic",
                             }
@@ -69,22 +83,41 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
                 )
             return httpx.Response(200, json=page)
         if request.url.host == "zoom.us":
-            return httpx.Response(200, content=b"synthetic media")
+            return httpx.Response(200, content=body)
         assert request.url.host == "archive.example"
+        if request.url.path == "/v1/uploads":
+            assert not base64_mode and request.method == "PUT"
+            assert request.content == body
+            assert request.headers["content-type"] == "application/octet-stream"
+            assert request.headers["x-content-size"] == str(len(body))
+            assert request.headers["x-content-sha256"] == sha
+            if fail_upload:
+                return httpx.Response(503, text="private upload details")
+            # A replay gets a fresh receipt but must keep its operation ID.
+            uploads.append(str(uuid4()))
+            return httpx.Response(
+                200, json={"upload_id": uploads[-1], "size": len(body), "sha256": sha}
+            )
         data = json.loads(request.content)
         if request.url.path.endswith("/import_call"):
             native_id, operation_id = data["native_id"], data["operation_id"]
+            artifact = data["artifacts"][0]
+            if base64_mode:
+                assert base64.b64decode(artifact["base64_data"]) == body
+                assert "upload_id" not in artifact
+            else:
+                assert artifact["upload_id"] == uploads[-1] and "base64_data" not in artifact
+                assert artifact["size"] == len(body) and artifact["sha256"] == sha
             imports.append(native_id)
             if operation_id not in operations:
                 assert native_id not in cards, "replay changed the operation ID"
                 operations[operation_id] = native_id
-                artifact = data["artifacts"][0]
                 cards[native_id] = [
                     {
                         "name": artifact["name"],
                         "role": "audio",
                         "id": "synthetic-file",
-                        "sha256": hashlib.sha256(b"synthetic media").hexdigest(),
+                        "sha256": sha,
                     }
                 ]
             assert operations[operation_id] == native_id
@@ -112,6 +145,17 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
         str(day),
     ]
     status = ["collection-status", str(state), "zoom", "--scope", "demo"]
+    if base64_mode:
+        regular.append("--base64")
+    else:
+        assert main(regular + ["--available-since", str(day)]) == 1
+        failure = capsys.readouterr()
+        assert "private upload details" not in failure.out + failure.err
+        failed = json.loads(failure.out)
+        assert failed["checked_until"] is None and failed["completed"] == 0
+        assert failed["error"] == "submission:HTTPStatusError"
+        assert not imports and not any(spool.iterdir())
+        fail_upload = False
     assert main(regular + ["--available-since", str(day)]) == 1
     failure = capsys.readouterr()
     assert "private provider details" not in failure.out + failure.err
@@ -125,6 +169,8 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
     assert main(regular + ["--available-since", str(day)]) == 0
     replayed = [f"synthetic-{i}" for i in range(11)]
     assert imports == replayed[:10] + replayed
+    assert len(uploads) == (0 if base64_mode else len(imports))
+    assert not any(spool.iterdir())
     assert set(cards) == set(replayed) and len(operations) == 11
     successful = json.loads(capsys.readouterr().out)
     assert successful["checked_until"] == str(day) and successful["error"] is None
@@ -138,6 +184,44 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
     assert main(status) == 1
     assert json.loads(capsys.readouterr().out) == blocked
     assert requests == []
+
+
+@pytest.mark.parametrize("mode", [[], ["--base64"]], ids=["stream", "base64"])
+@pytest.mark.parametrize(
+    "status, error", [("processing", zoom.RangeUnavailable), ("completed", ValueError)]
+)
+def test_zoom_checkpoint_rejects_pending_or_truncated_media(monkeypatch, mode, status, error):
+    monkeypatch.setenv("ZOOM_ACCESS_TOKEN", "synthetic")
+    args = parse(
+        [
+            "zoom",
+            "--scope",
+            "demo",
+            "--since",
+            "2026-03-01",
+            "--until",
+            "2026-03-01",
+            "--media",
+            *mode,
+        ]
+    )
+    recording = {
+        "id": "1",
+        "file_type": "M4A",
+        "status": status,
+        "file_size": 100,
+        "download_url": "https://zoom.us/synthetic",
+    }
+    meeting = {"uuid": "test", "recording_files": [recording], "start_time": "2026-03-01T12:00:00Z"}
+
+    def handler(request):
+        if request.url.host == "api.zoom.us":
+            return httpx.Response(200, json={"meetings": [meeting], "total_records": 1})
+        assert status == "completed"
+        return httpx.Response(200, content=b"truncated")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client, pytest.raises(error):
+        next(zoom.load(args, client, require_complete=True))
 
 
 @pytest.mark.parametrize(

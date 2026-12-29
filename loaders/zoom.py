@@ -1,6 +1,9 @@
 import os
 import re
+from contextlib import nullcontext
 from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .collection import RangeUnavailable
 from .common import download, media, record, text_file
@@ -107,37 +110,43 @@ def load(args, client, *, require_complete=False):
     for meeting in meetings(
         client, args.since, args.until, headers, require_complete=require_complete
     ):
-        files, parts = [], []
         recordings = (
             meeting["recording_files"] if require_complete else meeting.get("recording_files", [])
         )
         if require_complete and not isinstance(recordings, list):
             raise TypeError("Invalid Zoom recording files")
-        for f in sorted(recordings, key=lambda x: (x.get("recording_start", ""), x["id"])):
-            kind = f.get("file_type", "").lower()
-            speech = f.get("recording_type") == "audio_transcript"
-            if not (speech or args.media and kind in ("m4a", "mp4")):
-                continue
-            if f.get("status") != "completed":
-                if require_complete:
-                    raise RangeUnavailable
-                continue
-            data = download(client, f["download_url"], trusted, headers, extra)
-            if f.get("file_size") and len(data) != int(f["file_size"]):
-                raise ValueError("Incomplete Zoom file")
-            if speech:
-                vtt = data.decode("utf-8-sig")
-                parts.append(transcript_from_vtt(data))
-                files.append(
-                    dict(
-                        text_file(vtt, f"subtitles-{f['id']}.vtt"),
-                        role="subtitles",
-                        mime="text/vtt",
+        with TemporaryDirectory() if args.stream and args.media else nullcontext() as folder:
+            files, parts = [], []
+            for f in sorted(recordings, key=lambda x: (x.get("recording_start", ""), x["id"])):
+                kind = f.get("file_type", "").lower()
+                speech = f.get("recording_type") == "audio_transcript"
+                if not (speech or args.media and kind in ("m4a", "mp4")):
+                    continue
+                if f.get("status") != "completed":
+                    if require_complete:
+                        raise RangeUnavailable
+                    continue
+                output = Path(folder) / str(len(files)) if folder and not speech else None
+                data = download(client, f["download_url"], trusted, headers, extra, output=output)
+                if f.get("file_size") and (output.stat().st_size if output else len(data)) != int(
+                    f["file_size"]
+                ):
+                    raise ValueError("Incomplete Zoom file")
+                if speech:
+                    vtt = data.decode("utf-8-sig")
+                    parts.append(transcript_from_vtt(data))
+                    files.append(
+                        dict(
+                            text_file(vtt, f"subtitles-{f['id']}.vtt"),
+                            role="subtitles",
+                            mime="text/vtt",
+                        )
                     )
+                else:
+                    files.append(media(data, f"{f['id']}.{kind}"))
+            if parts:
+                files.insert(
+                    0, text_file("# Zoom transcript\n\n" + "\n".join(parts), "transcript.md")
                 )
-            else:
-                files.append(media(data, f"{f['id']}.{kind}"))
-        if parts:
-            files.insert(0, text_file("# Zoom transcript\n\n" + "\n".join(parts), "transcript.md"))
-        if files:
-            yield record(meeting["uuid"], meeting.get("topic"), meeting["start_time"], files)
+            if files:
+                yield record(meeting["uuid"], meeting.get("topic"), meeting["start_time"], files)

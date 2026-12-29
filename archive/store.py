@@ -257,6 +257,15 @@ def validate_projects(user, projects):
         raise HTTPException(403, "Проект вне области доступа")
 
 
+def register_upload(db, user, sha, size, locator):
+    return db.execute(
+        """INSERT INTO media_uploads(actor,sha256,size,locator) VALUES(%s,%s,%s,%s)
+        ON CONFLICT(actor,sha256,size) DO UPDATE SET locator=excluded.locator
+        RETURNING id AS upload_id,sha256,size""",
+        (user.actor, sha, size, Jsonb(locator)),
+    ).fetchone()
+
+
 def ingest(db, user, req):
     migrator = "migrate" in user.permissions and user.personal
     if (req.source_key or req.metadata or any(a.locator for a in req.artifacts)) and not migrator:
@@ -317,7 +326,20 @@ def ingest(db, user, req):
             ).fetchone()
             if known:
                 continue
-        prepared = media.prepare(item, migrator)
+        if item.upload_id is not None:
+            receipt = db.execute(
+                """SELECT locator FROM media_uploads
+                WHERE id=%s AND actor=%s AND sha256=%s AND size=%s""",
+                (item.upload_id, user.actor, item.sha256, item.size),
+            ).fetchone()
+            if not receipt:
+                raise HTTPException(404, "Загрузка не найдена")
+            locator = media.verified_object(receipt["locator"], item.sha256, item.size)
+            if locator != receipt["locator"]:
+                raise HTTPException(409, "Версия медиа не совпадает")
+            prepared = item.sha256, item.size, None, None, locator
+        else:
+            prepared = media.prepare(item, migrator)
         ident, new = add_artifact(db, c["id"], item.name, item.role, item.mime, prepared)
         if new:
             added.append(str(ident))
@@ -352,7 +374,7 @@ def ingest(db, user, req):
             (preferred, Jsonb(derived), int(not created), c["id"]),
         ).fetchone()
         event(db, c, user, {"imported": added, **({"derived": derived} if changed else {})})
-    return {"call_id": str(c["id"]), "revision": c["revision"], "added": added}
+    return {"call_id": str(c["id"]), "revision": c["revision"], "added": added, "state": "done"}
 
 
 def operation(db, user, req, action):
@@ -371,7 +393,8 @@ def operation(db, user, req, action):
         get(db, user, row["call_id"])
         if row["fingerprint"] != fingerprint:
             raise HTTPException(409, "Ключ использован с другими данными")
-        return row["result"]
+        result = row["result"]
+        return result if "job" in result else {"state": "done", **result}
     result = action(db, user, req)
     db.execute(
         "UPDATE operations SET call_id=%s,result=%s WHERE actor=%s AND operation_id=%s",
@@ -389,13 +412,18 @@ def status(db, user, req):
         raise HTTPException(404, "Операция не найдена")
     get(db, user, row["call_id"])
     result = row["result"]
-    if "job" in result:
-        result.update(
-            db.execute(
-                "SELECT state,attempts FROM asr_jobs WHERE id=%s", (result["job"],)
-            ).fetchone()
-        )
-    return result
+    if "job" not in result:
+        return {"state": "done", **result}
+    job = db.execute(
+        """SELECT attempts, CASE
+        WHEN state='pending' AND attempts>0 THEN 'retry'
+        WHEN state='running' AND retry_at<=now() THEN CASE
+            WHEN attempts>=3 THEN 'failed' ELSE 'retry' END
+        ELSE state END AS state
+        FROM asr_jobs WHERE id=%s""",
+        (result["job"],),
+    ).fetchone()
+    return {**result, **job, "asr_enabled": asr_enabled()}
 
 
 def edit(db, user, req):
@@ -490,7 +518,13 @@ def merge(db, user, req):
     return {"meeting_id": target, "records": len(rows)}
 
 
+def asr_enabled():
+    return bool(os.getenv("ASR_URL", "").strip())
+
+
 def queue_asr(db, user, req):
+    if not asr_enabled():
+        raise HTTPException(503, {"code": "asr_disabled", "message": "Распознавание отключено"})
     row = media_for(db, user, req.key, req.media_id)
     if row["role"] not in ("audio", "video"):
         raise HTTPException(422, "Нужно аудио или видео")

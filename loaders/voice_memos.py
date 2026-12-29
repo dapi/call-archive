@@ -3,7 +3,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .common import media, read, record
+from .common import file_media, record
 
 
 def recordings(folder, *, suffixes=(".m4a", ".wav", ".mp3", ".caf"), newest_first=True):
@@ -37,5 +37,5 @@ def load(args, client):
             row["id"],
             "Voice Memos",
             row["recorded_at"].isoformat(),
-            [media(read(path), "memo" + path.suffix.lower())],
+            [file_media(path, "memo" + path.suffix.lower(), args)],
         )

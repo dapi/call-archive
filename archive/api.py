@@ -1,22 +1,27 @@
+import asyncio
 import hmac
 import json
 import logging
 import os
+import re
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
 
+import anyio
 import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import ValidationError
+from starlette.requests import ClientDisconnect
 
-from . import asr, media, search, store
+from . import asr, media, search, store, uploads
 from .models import TOOLS, Identity
+from .request_limits import BodyTooLarge, RequestLimits, too_large_response
 
 log = logging.getLogger(__name__)
 
@@ -32,8 +37,17 @@ def background(pool, stop, process):
             stop.wait(15)
 
 
+def positive_setting(name, default):
+    value = int(os.getenv(name, default))
+    if value < 1:
+        raise ValueError(f"{name} must be positive")
+    return value
+
+
 @asynccontextmanager
 async def lifespan(app):
+    app.state.max_request_bytes = positive_setting("MAX_REQUEST_BYTES", 192 * 1024**2)
+    app.state.import_slots = asyncio.Semaphore(positive_setting("IMPORT_CONCURRENCY", 2))
     identities = [Identity.model_validate(x) for x in json.loads(os.environ["IDENTITIES"])]
     if not identities or len({u.token for u in identities}) != len(identities):
         raise RuntimeError("Missing or duplicate credentials")
@@ -50,8 +64,6 @@ async def lifespan(app):
             db.execute("SELECT pg_advisory_xact_lock(967115)")
             db.execute(Path(__file__).with_name("schema.sql").read_text())
         app.state.pool = pool
-        if os.getenv("ASR_URL"):
-            threading.Thread(target=asr.worker, args=(pool, stop), daemon=True).start()
         workers = [search.index_terms]
         if os.getenv("JINA_URL"):
             workers.append(search.index_batch)
@@ -59,6 +71,8 @@ async def lifespan(app):
             threading.Thread(target=background, args=(pool, stop, process), daemon=True)
             for process in workers
         ]
+        if store.asr_enabled():
+            threads.append(threading.Thread(target=asr.worker, args=(pool, stop), daemon=True))
         for worker in threads:
             worker.start()
         try:
@@ -85,6 +99,10 @@ def auth(request: Request, authorization: str = Header(default="")):
 async def private(request, call_next):
     try:
         response = await call_next(request)
+    except ClientDisconnect:
+        response = Response(status_code=499)
+    except BodyTooLarge:
+        response = too_large_response(app.state.max_request_bytes)
     except psycopg.errors.UniqueViolation:
         response = JSONResponse({"detail": "Конфликт идентификаторов"}, 409)
     except Exception as exc:  # noqa: BLE001 - keep request and database details out of logs
@@ -93,6 +111,9 @@ async def private(request, call_next):
     response.headers["Cache-Control"] = "private, no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
+
+
+app.add_middleware(RequestLimits)
 
 
 @app.get("/ready")
@@ -126,6 +147,31 @@ HANDLERS = {
     "merge_meetings": store.merge,
     "retranscribe": lambda db, u, r: store.operation(db, u, r, store.queue_asr),
 }
+
+
+@app.put("/v1/uploads")
+async def upload(request: Request, user: Annotated[Identity, Depends(auth)]):
+    if "import" not in user.permissions:
+        raise HTTPException(403, "Недостаточно прав")
+    if (
+        request.headers.get("content-type", "").split(";")[0].strip().lower()
+        != "application/octet-stream"
+    ):
+        raise HTTPException(415, "Ожидается application/octet-stream")
+    sha = request.headers.get("x-content-sha256", "")
+    length = request.headers.get("x-content-size", "")
+    if not re.fullmatch("[0-9a-f]{64}", sha) or not re.fullmatch("[1-9][0-9]{0,18}", length):
+        raise HTTPException(422, "Нужны X-Content-SHA256 и X-Content-Size")
+    size = int(length)
+    if size > app.state.max_request_bytes:
+        return too_large_response(app.state.max_request_bytes)
+    locator = await uploads.receive(request.stream(), sha, size)
+
+    def save():
+        with app.state.pool.connection() as db:
+            return store.register_upload(db, user, sha, size, locator)
+
+    return await anyio.to_thread.run_sync(save)
 
 
 @app.post("/v1/{operation}")
@@ -190,6 +236,11 @@ def execute(operation: str, payload: dict, user: Annotated[Identity, Depends(aut
                     (c["id"],),
                 ).fetchall()
             }
+    if operation == "asr_status":
+        if not user.personal or "asr" not in user.permissions:
+            raise HTTPException(403, "Недостаточно прав")
+        with app.state.pool.connection() as db:
+            return asr.status(db)
     if operation == "index_status" and user.personal:
         with app.state.pool.connection() as db:
             return db.execute("""SELECT count(*) AS total,
