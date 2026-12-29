@@ -2,14 +2,17 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import math
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent import futures
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -18,10 +21,18 @@ from psycopg import sql
 
 TOKEN = "synthetic-benchmark-only-not-a-secret"
 TEXT = "Синтетический маяк измеряет нагрузку на архив.\n" * 200
+BLOCK = bytes(1024**2)
+
+
+def blocks(mib):
+    for _ in range(mib):
+        yield BLOCK
 
 
 def serve(args):
+    import anyio
     import uvicorn
+    from fastapi import HTTPException, Request
 
     from archive import api, asr, media, search
 
@@ -29,6 +40,30 @@ def serve(args):
     lock = threading.Lock()
     mixed = threading.Event()
     vector = json.dumps([1.0] + [0.0] * 1023)
+    size = args.media_mib * len(BLOCK)
+    digest = hashlib.sha256()
+    for block in blocks(args.media_mib):
+        digest.update(block)
+    expected = digest.hexdigest()
+    objects = Path(args.objects)
+    preloaded = objects / "preloaded"
+    if args.mode == "locator":
+        with preloaded.open("wb") as target:
+            for block in blocks(args.media_mib):
+                target.write(block)
+
+    class SyntheticS3:
+        def get_object(self, *, Bucket, Key, VersionId):
+            assert Bucket == "synthetic" and VersionId == "1"
+            name = Key.removeprefix("sources/")
+            assert name == "preloaded" or uuid4_hex(name)
+            delay("upload", args.upload_delay)
+            return {"Body": (objects / name).open("rb"), "VersionId": "1"}
+
+    def uuid4_hex(name):
+        return len(name) == 32 and all(c in "0123456789abcdef" for c in name)
+
+    media.s3 = SyntheticS3
 
     def delay(kind, seconds):
         with lock:
@@ -58,6 +93,24 @@ def serve(args):
     media.upload = upload
     search.embed = embed
     asr.transcribe = transcribe
+
+    @api.app.put("/benchmark-stream")
+    async def stage_stream(request: Request):
+        # Benchmark-only socket-to-file staging. The normal API verifies the resulting
+        # object through its actual locator path; this route is never shipped in archive.api.
+        name = uuid4().hex
+        received = 0
+        sha = hashlib.sha256()
+        async with await anyio.open_file(objects / name, "xb") as stream:
+            async for part in request.stream():
+                received += len(part)
+                if received > size:
+                    raise HTTPException(413)
+                sha.update(part)
+                await stream.write(part)
+        if (sha.hexdigest(), received) != (expected, size):
+            raise HTTPException(422)
+        return {"uri": f"s3://synthetic/sources/{name}", "version_id": "1"}
 
     @api.app.post("/benchmark-mixed")
     async def start_mixed():
@@ -90,8 +143,15 @@ def wait_for(check, timeout=45):
     raise RuntimeError("Synthetic service or workload did not become ready")
 
 
-def benchmark(args, dsn):
-    env = {**os.environ, "DATABASE_URL": dsn, "ASR_URL": "synthetic", "JINA_URL": "synthetic"}
+def benchmark(args, dsn, objects):
+    env = {
+        **os.environ,
+        "DATABASE_URL": dsn,
+        "ASR_URL": "synthetic",
+        "JINA_URL": "synthetic",
+        "S3_BUCKET": "synthetic",
+        "S3_READ_PREFIXES": "[]",
+    }
     for name in ("MAX_REQUEST_BYTES", "IMPORT_CONCURRENCY", "LEGACY_ZOOM_KEYS"):
         env.pop(name, None)
     env["IDENTITIES"] = json.dumps(
@@ -100,12 +160,21 @@ def benchmark(args, dsn):
                 "actor": "benchmark",
                 "token": TOKEN,
                 "personal": True,
-                "permissions": ["read", "import", "asr"],
+                "permissions": ["read", "import", "asr", "migrate"],
             }
         ]
     )
     server = subprocess.Popen(
-        [sys.executable, "-m", "scripts.benchmark_import", *sys.argv[1:], "--serve"], env=env
+        [
+            sys.executable,
+            "-m",
+            "scripts.benchmark_import",
+            *sys.argv[1:],
+            "--serve",
+            "--objects",
+            objects,
+        ],
+        env=env,
     )
     try:
         with httpx.Client(
@@ -135,16 +204,11 @@ def benchmark(args, dsn):
                 except httpx.ConnectError:
                     return False
 
-            def ingest(key, binary=None):
+            def ingest(key, **source):
                 artifacts = [{"role": "transcript", "name": "text.txt", "text": TEXT}]
-                if binary:
+                if source:
                     artifacts.append(
-                        {
-                            "role": "audio",
-                            "name": "audio.wav",
-                            "mime": "audio/wav",
-                            "base64_data": binary,
-                        }
+                        {"role": "audio", "name": "audio.wav", "mime": "audio/wav", **source}
                     )
                 return post(
                     "import_call",
@@ -163,18 +227,25 @@ def benchmark(args, dsn):
                 )
 
             def phase(workload=None):
-                latencies, samples = [], []
+                latencies, samples, rss_samples = [], [], []
+                started = time.monotonic()
                 stop = threading.Event()
 
                 def sample():
                     while not stop.is_set():
                         row = client.get("/benchmark-metrics").raise_for_status().json()
-                        rss = subprocess.check_output(["ps", "-o", "rss=", "-p", str(server.pid)])
-                        samples.append({**row, "rss_kib": int(rss)})
+                        samples.append(row)
                         stop.wait(0.05)
 
-                with futures.ThreadPoolExecutor() as workers:
+                def sample_rss():
+                    while not stop.is_set():
+                        rss = subprocess.check_output(["ps", "-o", "rss=", "-p", str(server.pid)])
+                        rss_samples.append(int(rss))
+                        stop.wait(0.05)
+
+                with futures.ThreadPoolExecutor(max_workers=args.parallel + 2) as workers:
                     sampler = workers.submit(sample)
+                    memory_sampler = workers.submit(sample_rss)
                     load = (
                         [workers.submit(workload, i) for i in range(args.parallel)]
                         if workload
@@ -190,11 +261,13 @@ def benchmark(args, dsn):
                     finally:
                         stop.set()
                         sampler.result()
+                        memory_sampler.result()
                 return {
+                    "phase_seconds": round(time.monotonic() - started, 2),
                     "import_429": len(overloads),
                     "searches": len(latencies),
                     "search_p95_ms": round(p95(latencies), 1),
-                    "rss_peak_mib": round(max(s["rss_kib"] for s in samples) / 1024, 1),
+                    "rss_peak_mib": round(max(rss_samples) / 1024, 1),
                     "pool_busy_peak": max(s["busy"] for s in samples),
                     "pool_capacity": samples[0]["pool_max"],
                     "pool_waiting_peak": max(s["waiting"] for s in samples),
@@ -213,19 +286,43 @@ def benchmark(args, dsn):
             wait_for(lambda: not post("index_status")["pending"])
             idle = phase()
             # Buffered client payload is in this driver process, not the measured API RSS.
-            binary = base64.b64encode(bytes(args.media_mib * 1024**2)).decode()
+            binary = None
+            if args.mode == "base64":
+                binary = base64.b64encode(bytes(args.media_mib * len(BLOCK))).decode()
+            sha = hashlib.sha256()
+            for block in blocks(args.media_mib):
+                sha.update(block)
             client.post("/benchmark-mixed").raise_for_status()
-            seed = ingest("asr-seed", "AA==")
+            seed = ingest("asr-seed", base64_data="AA==")
             queue("asr-seed-job", seed)
             wait_for(lambda: client.get("/benchmark-metrics").json()["asr"])
 
             def mixed_worker(i):
                 for n in range(args.imports):
                     key = f"load-{i}-{n}"
-                    queue("asr-" + key, ingest(key, binary))
+                    if args.mode == "base64":
+                        source = {"base64_data": binary}
+                    else:
+                        locator = {"uri": "s3://synthetic/sources/preloaded", "version_id": "1"}
+                        if args.mode == "stream":
+                            locator = (
+                                client.put(
+                                    "/benchmark-stream",
+                                    content=blocks(args.media_mib),
+                                    headers={"Content-Type": "application/octet-stream"},
+                                )
+                                .raise_for_status()
+                                .json()
+                            )
+                        source = {
+                            "locator": locator,
+                            "sha256": sha.hexdigest(),
+                            "size": args.media_mib * len(BLOCK),
+                        }
+                    queue("asr-" + key, ingest(key, **source))
 
             mixed = phase(mixed_worker)
-            print(json.dumps({"idle": idle, "mixed": mixed}, indent=2))
+            print(json.dumps({"mode": args.mode, "idle": idle, "mixed": mixed}, indent=2))
             if not mixed["all_three_active_samples"]:
                 raise RuntimeError("No overlap sampled; increase the synthetic delay or workload")
     finally:
@@ -239,6 +336,8 @@ def benchmark(args, dsn):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("base64", "stream", "locator"), default="base64")
+    parser.add_argument("--objects", help=argparse.SUPPRESS)
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--db-port", required=True, type=int)
     for name, default in (
@@ -268,7 +367,8 @@ def main():
         db.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
         db.execute(sql.SQL("CREATE SCHEMA {} ").format(sql.Identifier(schema)))
         try:
-            benchmark(args, dsn + f" options='-c search_path={schema},public'")
+            with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix=".benchmark-objects-") as temp:
+                benchmark(args, dsn + f" options='-c search_path={schema},public'", temp)
         finally:
             db.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
