@@ -7,12 +7,14 @@ from collections import Counter
 import httpx
 from psycopg.types.json import Jsonb
 
+from .lines import covering_lines, line_ends
 from .terms import normalized_terms
 
 MODEL = "jina-embeddings-v5-text-small-retrieval-mlx"
 
 
 def segments(text):
+    ends = line_ends(text)
     start = 0
     while start < len(text):
         end = min(start + 2600, len(text))
@@ -22,8 +24,7 @@ def segments(text):
                 end = boundary + 1
         part = text[start:end]
         if part.strip():
-            first = text.count("\n", 0, start) + 1
-            yield start, first, first + part.rstrip("\n").count("\n"), part
+            yield start, *covering_lines(ends, start, end), part
         if end == len(text):
             break
         start = end - 200
@@ -155,7 +156,7 @@ def search(db, user, req):
         """WITH eligible AS MATERIALIZED (
         SELECT c.id AS call_id,c.source_key AS key, c.recorded_at,
             coalesce(c.edits->>'title',c.original->>'title') AS title,
-            a.name, a.sha256, k.id,k.artifact_id AS version,k.offset_chars,k.start_line,k.end_line,k.passage,
+            a.name, a.sha256, k.id,k.artifact_id AS version,k.offset_chars,k.passage,
             k.lexemes,k.embedding,k.model
         FROM calls c JOIN artifacts a ON c.id=a.call_id
         JOIN chunks k ON a.id=k.artifact_id
@@ -217,8 +218,7 @@ def search(db, user, req):
         FROM eligible WHERE %(vector)s::vector IS NOT NULL AND embedding IS NOT NULL AND model=%(model)s
         ORDER BY call_id,distance,id
     ), ranked AS (
-        SELECT e.call_id,e.key,e.title,e.recorded_at,e.version,e.name,e.sha256,e.start_line,e.end_line,
-         e.offset_chars,e.passage,
+        SELECT e.call_id,e.key,e.title,e.recorded_at,e.version,e.name,e.sha256,e.offset_chars,e.passage,
          (CASE WHEN f.exact THEN 1 ELSE 0 END)+
          -- Equal passages deserve equal semantic weight, independent of insertion order.
          coalesce(0.8*f.scaled,0)+0.2*greatest(0,1-s.distance) AS score
@@ -226,11 +226,21 @@ def search(db, user, req):
         JOIN eligible e ON e.id=CASE WHEN f.exact OR s.id IS NULL OR f.scaled IS NOT NULL
               THEN f.id ELSE s.id END
     )
-    SELECT * FROM ranked ORDER BY score DESC,call_id LIMIT %(limit)s OFFSET %(skip)s""",
+    SELECT page.*, a.content FROM (
+        SELECT * FROM ranked ORDER BY score DESC,call_id LIMIT %(limit)s OFFSET %(skip)s
+    ) page JOIN artifacts a ON a.id=page.version ORDER BY page.score DESC,page.call_id""",
         params,
     ).fetchall()
     for row in rows:
-        row["uri"] = (
-            f"archive://{row['call_id']}/{row['version']}#L{row['start_line']}-L{row['end_line']}"
+        # Previously indexed chunks can still carry the old LF-based metadata.
+        # Resolve citations from the immutable text without rebuilding any index.
+        start = row["offset_chars"]
+        first, last = covering_lines(
+            line_ends(row.pop("content")), start, start + len(row["passage"])
+        )
+        row.update(
+            start_line=first,
+            end_line=last,
+            uri=f"archive://{row['call_id']}/{row['version']}#v2:L{first}-L{last}",
         )
     return {"results": rows, "mode": "hybrid" if vector else "lexical"}

@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from psycopg.types.json import Jsonb
 
 from . import media
+from .lines import read_lines
 from .search import ACCESS, FILTERS, filters, segments
 
 
@@ -120,20 +121,23 @@ def details(db, user, key):
 
 
 def read(db, user, req):
+    lf_only = False
     if req.key.startswith("archive://"):
         import re
 
         match = re.fullmatch(
-            r"archive://([a-f0-9-]{36})/([a-f0-9-]{36})#L([1-9]\d*)-L([1-9]\d*)", req.key
+            r"archive://([a-f0-9-]{36})/([a-f0-9-]{36})#(v2:)?L([1-9]\d*)-L([1-9]\d*)",
+            req.key,
         )
         if not match:
             raise HTTPException(422, "Некорректная ссылка")
+        lf_only = match[3] is None
         req = req.model_copy(
             update={
                 "key": match[1],
                 "version": match[2],
-                "start_line": int(match[3]),
-                "end_line": int(match[4]),
+                "start_line": int(match[4]),
+                "end_line": int(match[5]),
             }
         )
     prefix = os.getenv("LEGACY_SOURCE_PREFIX")
@@ -191,7 +195,7 @@ def read(db, user, req):
         raise HTTPException(404 if req.version or req.name else 409, "Текст недоступен")
     text = row.pop("content")
     if req.start_line != 1 or req.end_line:
-        text = "".join(text.splitlines(keepends=True)[req.start_line - 1 : req.end_line])
+        text = read_lines(text, req.start_line, req.end_line, lf_only=lf_only)
     end = req.offset + req.length
     return row | {
         "version": row["id"],
