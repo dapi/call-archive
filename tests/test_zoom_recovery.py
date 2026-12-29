@@ -546,3 +546,78 @@ def test_legacy_blank_repair_needs_explicit_mapping_and_verified_import(
     assert main(args) == 0
     out = capsys.readouterr()
     assert "corrected" not in out.out + out.err
+
+
+@pytest.mark.parametrize("peer", ["known", "previous", "anonymous", "identical"])
+def test_each_missing_uuid_needs_a_distinct_replacement(replay, peer):
+    run, _, _, _ = replay
+    x, y = meeting("X", "a"), meeting("Y", "b")
+    del y["uuid"]
+    if peer in ("known", "previous"):
+        x = meeting("X", "a", "b")
+        y = dict(y, recording_count=2, recording_files=[])
+    else:
+        del x["uuid"]
+        if peer == "identical":
+            x = deepcopy(y)
+    if peer == "previous":
+        result = run(page(x, total_records=2, next_page_token="next"), page(y, total_records=2))
+    else:
+        result = run(page(x, y))
+    assert result.error == "range_unavailable"
+    complete = meeting("X", "a", "b")
+    unrelated = dict(meeting("Z", "z"), start_time="2026-03-08T12:00:00Z")
+    assert run(page(complete, unrelated)).error == "range_unavailable"
+    # Preserve all observed IDs, including Z.
+    restored = meeting("Y", "b", "c")
+    assert run(page(complete, restored, unrelated)).error is None
+
+
+def test_misplaced_meeting_must_reappear_inside_the_requested_span(replay):
+    run, saved, _, _ = replay
+    a, b = meeting("A", "a"), meeting("B", "b")
+    c = dict(meeting("C", "c"), start_time="2026-03-21T01:00:00Z")
+    assert run(page(a, total_records=2, next_page_token="more"), 503).error
+    assert run(page(a, c), page(c), end=21).error == "range_unavailable"
+    assert run(page(a, b), page(), end=21).error == "range_unavailable"
+    assert ("C", "c.m4a") not in saved
+    assert run(page(a, b), page(c), end=21).error is None
+    assert ("C", "c.m4a") in saved
+
+
+def test_legacy_anonymous_id_only_resolves_after_verification(replay):
+    run, _, _, state = replay
+    key = _file_hash("\0" + "2026-03-02/2026-03-20", "a")
+    with sqlite3.connect(state) as db:
+        db.execute("INSERT INTO pending_submissions VALUES ('zoom','demo',?)", (key,))
+    assert run(page(meeting("A", "b"))).error == "range_unavailable"
+    assert run(page(meeting("A", "a")), fail=True).error
+    assert run(page(meeting("A", "b"))).error == "range_unavailable"
+    assert run(page(meeting("A", "a"))).error is None
+
+
+def test_reassign_anonymous_match_across_pages(replay):
+    run, _, _, _ = replay
+    small, large = meeting("A", "a"), meeting("B", "a", "b")
+    first, second = deepcopy(small), deepcopy(large)
+    del first["uuid"], second["uuid"]
+    assert run(page(first, second)).error == "range_unavailable"
+    # Matching the first row to B would leave no candidate for the second.
+    assert (
+        run(
+            page(large, total_records=2, next_page_token="next"), page(small, total_records=2)
+        ).error
+        is None
+    )
+
+
+def test_previous_single_group_checkpoint_keeps_minimum(replay):
+    run, _, _, state = replay
+    evidence = json.dumps([None, [hashlib.sha256(b"a").hexdigest()]])
+    with sqlite3.connect(state) as db:
+        db.execute(
+            "INSERT INTO pending_groups VALUES ('zoom','demo','2026-03-02','2026-03-20',?,2)",
+            (evidence,),
+        )
+    assert run(page(meeting("A", "a"))).error == "range_unavailable"
+    assert run(page(meeting("A", "a", "b"))).error is None

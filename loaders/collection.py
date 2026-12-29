@@ -133,11 +133,43 @@ def _item_keys(item):
         yield _file_hash(native, f["name"])
 
 
-def _group(stamp, identifiers):
-    return (
-        hashlib.sha256(stamp.encode()).hexdigest() if stamp else None,
-        frozenset(hashlib.sha256(value.encode()).hexdigest() for value in identifiers),
-    )
+def _digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _group(stamp, identifiers, count):
+    return (_digest(stamp) if stamp else None, sorted(map(_digest, identifiers)), count)
+
+
+def _covered(window, snapshot, candidates):
+    # Each row needs its own meeting. Reassign a flexible match if a later
+    # row has only one possible UUID. A timestamp also pins a misplaced row
+    # to its actual day, even when it was discovered in another window.
+    excluded = set(snapshot["known"])
+    choices = [
+        [
+            native
+            for native, bounds, when, files, size in candidates
+            if native not in excluded
+            and (stamp == when if stamp else window == bounds)
+            and count <= size
+            and files.issuperset(ids)
+        ]
+        for stamp, ids, count in snapshot["rows"]
+    ]
+    assigned = {}
+
+    def match(index, visited):
+        for native in choices[index]:
+            if native in visited:
+                continue
+            visited.add(native)
+            if native not in assigned or match(assigned[native], visited):
+                assigned[native] = index
+                return True
+        return False
+
+    return all(match(index, set()) for index in range(len(choices)))
 
 
 class Pending:
@@ -154,14 +186,17 @@ class Pending:
                 self.key,
             )
         }
-        self.groups = {}
+        self.groups = []
+        self.candidates = []
         for left, right, evidence, count in db.execute(
             "SELECT since, until, evidence, expected FROM pending_groups WHERE source=? AND scope=?",
             self.key,
         ):
-            stamp, ids = json.loads(evidence)
+            snapshot = json.loads(evidence)
+            if isinstance(snapshot, list):  # Older checkpoints stored a single group.
+                snapshot = {"rows": [[*snapshot, count]], "known": []}
             bounds = date.fromisoformat(left), date.fromisoformat(right)
-            self.groups.setdefault(bounds, {})[stamp, frozenset(ids)] = count
+            self.groups.append((bounds, snapshot))
         self.expected = dict(
             db.execute(
                 "SELECT meeting_hash, expected FROM pending_file_counts WHERE source=? AND scope=?",
@@ -180,18 +215,19 @@ class Pending:
     def replay(self, enumerate_inventory, start, end):
         # Recheck the exact bounds that produced a total. A new meeting on
         # another day must not make up for a missing row on a failed page.
+        self.bounds = start, end
         for left, right in sorted(self.windows):
             if not start <= left <= right <= end:
                 raise RangeUnavailable
             if start < left:
-                yield from enumerate_inventory(start, left - timedelta(days=1), self.remember)
-            yield from enumerate_inventory(left, right, self.remember)
+                yield from enumerate_inventory(start, left - timedelta(days=1), self)
+            yield from enumerate_inventory(left, right, self)
             if right == end:
                 return
             start = right + timedelta(days=1)
-        yield from enumerate_inventory(start, end, self.remember)
+        yield from enumerate_inventory(start, end, self)
 
-    def remember(
+    def __call__(
         self,
         files,
         *,
@@ -202,6 +238,7 @@ class Pending:
         minimum=0,
         reported=None,
         anonymous=(),
+        peers=(),
         candidates=(),
     ):
         # Discovery is durable even if the continuation token or a later page
@@ -216,18 +253,16 @@ class Pending:
                         "INSERT OR REPLACE INTO pending_windows VALUES (?, ?, ?, ?, ?)",
                         (*self.key, str(start), str(end), expected),
                     )
-                for stamp, ids, count in anonymous:
-                    when, hashes = _group(stamp, ids)
+                if anonymous:
+                    # Preserve multiplicity and prior pages' identified peers.
+                    # Separate attempts may describe the same missing meetings.
+                    snapshot = {
+                        "rows": [_group(*row) for row in anonymous],
+                        "known": sorted(map(_digest, peers)),
+                    }
                     self.db.execute(
-                        """INSERT INTO pending_groups VALUES (?, ?, ?, ?, ?, ?)
-                           ON CONFLICT DO UPDATE SET expected=max(expected,excluded.expected)""",
-                        (
-                            *self.key,
-                            str(start),
-                            str(end),
-                            json.dumps([when, sorted(hashes)]),
-                            count,
-                        ),
+                        "INSERT OR IGNORE INTO pending_groups VALUES (?, ?, ?, ?, ?, ?)",
+                        (*self.key, str(start), str(end), json.dumps(snapshot), len(anonymous)),
                     )
             self._add(_file_hash(native, name) for native, name in files)
             # Even an apparently complete row may belong to a rejected page.
@@ -243,16 +278,17 @@ class Pending:
                 )
         if window is not None and reported is not None and reported < expected:
             raise RangeUnavailable
-        # A candidate must satisfy the original count and all identified files
-        # on its own. Nothing is removed from SQLite before the final commit.
-        unmatched = self.groups.get(window)
-        if unmatched:
-            for stamp, ids, size in candidates:
-                when, hashes = _group(stamp, ids)
-                for group, count in list(unmatched.items()):
-                    original, required = group
-                    if (not original or when == original) and size >= count and required <= hashes:
-                        del unmatched[group]
+        if self.groups:
+            for native, stamp, ids, size in candidates:
+                self.candidates.append(
+                    (
+                        _digest(native),
+                        window,
+                        _digest(stamp) if stamp else None,
+                        set(map(_digest, ids)),
+                        size,
+                    )
+                )
         for native, size in complete:
             marker = _file_hash(native, "")
             if size < self.expected.get(marker, 0):
@@ -267,7 +303,9 @@ class Pending:
         # No rejected page, failed download or interrupted run can erase an
         # outstanding list. Legacy markers without saved counts work here too.
         self._forget(self.resolved)
-        if self.remaining() or any(self.groups.values()):
+        if self.remaining() or not all(
+            _covered(window, snapshot, self.candidates) for window, snapshot in self.groups
+        ):
             raise RangeUnavailable
         self.db.execute("DELETE FROM pending_groups WHERE source=? AND scope=?", self.key)
         self.db.execute("DELETE FROM pending_file_counts WHERE source=? AND scope=?", self.key)

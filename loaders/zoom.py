@@ -53,6 +53,7 @@ def _observe_page(rows, inventory, start, until, matches, total, on_page):
     # Zoom's envelope can be correct while one of its rows belongs to the
     # next interval. It cannot stand in for a meeting in the current one.
     observed = []
+    misplaced = []
     new_ids = set()
     unknown = 0
     valid_dates = True
@@ -62,6 +63,7 @@ def _observe_page(rows, inventory, start, until, matches, total, on_page):
             valid_dates = False
         elif not start <= date.fromisoformat(stamp[:10]) <= until:
             valid_dates = False
+            misplaced.append((date.fromisoformat(stamp[:10]), row))
             continue
         observed.append(row)
         native = row.get("uuid") if isinstance(row, dict) else None
@@ -72,7 +74,14 @@ def _observe_page(rows, inventory, start, until, matches, total, on_page):
     # Keep only evidence for our dates when the response covers another range.
     reported = total if matches else None
     minimum = max(reported or 0, len(inventory) + len(new_ids) + unknown)
-    on_page(observed, window=(start, until), minimum=minimum, reported=reported)
+    on_page(
+        observed,
+        window=(start, until),
+        minimum=minimum,
+        reported=reported,
+        misplaced=misplaced,
+        previous=inventory.keys(),
+    )
     if not valid_dates:
         raise RangeUnavailable
 
@@ -214,7 +223,9 @@ def blank_id_repairs(entries):
     return repairs
 
 
-def _remember_files(page, include_media, remember, *, window, minimum, reported, repairs=None):
+def _remember_files(
+    page, include_media, remember, *, window, minimum, reported, previous, repairs=None
+):
     # Keep identifiable files even when another entry on this page is malformed.
     files, complete, incomplete, resolved = [], [], [], []
     anonymous, candidates = [], []
@@ -240,11 +251,13 @@ def _remember_files(page, include_media, remember, *, window, minimum, reported,
         if not identified:
             anonymous.append((_started(meeting), selected, _file_minimum(meeting)))
         elif valid:
-            candidates.append((_started(meeting), selected, len(recordings)))
+            candidates.append((native, _started(meeting), selected, len(recordings)))
             complete.append((native, len(recordings)))
             # Only a successfully verified selection may reconcile conflicting
             # formats, including old filename hashes and the ID-only marker.
             for ident in selected:
+                # Legacy checkpoints keyed unidentified files by exact dates.
+                resolved.append((f"\0{window[0]}/{window[1]}", ident))
                 if repairs:
                     old = repairs.get((native, ident))
                     if old is not None:
@@ -267,6 +280,9 @@ def _remember_files(page, include_media, remember, *, window, minimum, reported,
         minimum=minimum,
         reported=reported,
         anonymous=anonymous,
+        peers=set(previous).union(native for native, _ in complete + incomplete)
+        if anonymous
+        else (),
         candidates=candidates,
     )
     if anonymous or incomplete:
@@ -295,7 +311,11 @@ def load(args, client, *, require_complete=False, remember=None):
 
     extra = set(os.getenv("ZOOM_DOWNLOAD_HOSTS", "").split(",")) - {""}
 
-    def discovered(page, **coverage):
+    def discovered(page, *, misplaced, **coverage):
+        # Keep evidence for the full attempt without counting wrong-day rows
+        # towards this particular window. Never import from the rejected page.
+        left, right = getattr(remember, "bounds", (args.since, args.until))
+        page.extend(row for day, row in misplaced if left <= day <= right)
         _remember_files(
             page, args.media, remember, repairs=getattr(args, "repairs", None), **coverage
         )
