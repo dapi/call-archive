@@ -263,3 +263,59 @@ def test_asr_replay_reuses_job(clients, monkeypatch):
     for _ in range(2):
         submit(API(), args, item)
     assert len(jobs) == 2 and jobs[0] == jobs[1]
+
+
+def test_shared_inventory_rejects_repeated_pages_and_foreign_documents(monkeypatch):
+    from datetime import date
+
+    day = date(2026, 2, 1)
+    with pytest.raises(ValueError, match="Repeated Zoom"):
+        list(zoom.iter_recordings(lambda _: {"meetings": [], "next_page_token": "same"}, day, day))
+    monkeypatch.setattr(
+        krisp, "command", lambda *a: '{"structuredContent":{"results":[{"id":"other"}]}}'
+    )
+    with pytest.raises(ValueError, match="Unexpected Krisp"):
+        krisp.get_documents(["demo"])
+    with pytest.raises(ValueError, match="prefix"):
+        telegram.list_messages("1", 1, invoke=lambda _: 'unexpected\n{"messages":[]}')
+
+
+def test_shared_voice_inventory_and_local_identity(tmp_path):
+    import hashlib
+
+    path = tmp_path / "demo.qta"
+    path.write_bytes(b"fixture")
+    with sqlite3.connect(tmp_path / "CloudRecordings.db") as db:
+        db.execute("CREATE TABLE ZCLOUDRECORDING(ZUNIQUEID,ZPATH,ZDATE,ZDURATION)")
+        db.execute("INSERT INTO ZCLOUDRECORDING VALUES ('a','demo.qta',0,2.5)")
+        db.execute("INSERT INTO ZCLOUDRECORDING VALUES ('b','missing.qta',1,5)")
+    (row,) = voice_memos.recordings(tmp_path, suffixes={".qta"}, newest_first=False)
+    assert row["duration_seconds"] == 2.5
+    assert row["recorded_at"].isoformat() == "2001-01-01T00:00:00+00:00"
+    digest = hashlib.sha256(b"fixture").hexdigest()
+    assert local.sha256_file(row["audio"]) == digest
+    assert local.stable_local_key(path, digest) == "demo-" + digest[:12]
+
+
+def test_shared_krisp_retry_and_fallback(monkeypatch):
+    import subprocess
+    import time
+
+    replies = iter(
+        [
+            subprocess.TimeoutExpired("krisp", 1),
+            b"{",
+            b"## Transcript\n123\n# Recording Download Link\nprivate",
+        ]
+    )
+
+    def invoke(args, **kwargs):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setattr(krisp, "run", invoke)
+    monkeypatch.setenv("KRISP_MAX_ATTEMPTS", "2")
+    assert krisp.extract_transcript(krisp.get_documents(["demo"])["demo"]) == "## Transcript\n123\n"

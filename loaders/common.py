@@ -7,10 +7,6 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-import httpx
-
-from archive.models import Import
-
 
 def moment(value):
     if not value:
@@ -60,6 +56,8 @@ def media(data, name):
 
 
 def download(client, url, allowed, headers=None, redirect_hosts=()):
+    import httpx
+
     original = allowed
     for _ in range(5):
         target = httpx.URL(url)
@@ -92,7 +90,7 @@ def download(client, url, allowed, headers=None, redirect_hosts=()):
     raise ValueError("Too many redirects")
 
 
-def run(args):
+def run(args, *, timeout=210):
     # External CLIs have their own sessions. Do not pass archive or provider secrets.
     env = {
         k: v
@@ -100,7 +98,7 @@ def run(args):
         if k
         in ("PATH", "HOME", "TMPDIR", "LANG", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
     }
-    return subprocess.run(args, capture_output=True, check=True, timeout=210, env=env).stdout
+    return subprocess.run(args, capture_output=True, check=True, timeout=timeout, env=env).stdout
 
 
 def record(native_id, title, recorded_at, artifacts):
@@ -129,6 +127,8 @@ def identity(args, native_id):
 
 
 def submit(client, args, item):
+    from archive.models import Import
+
     authority, scope, native = identity(args, item["native_id"])
     data = dict(
         item, authority=authority, scope=scope, native_id=native, projects=sorted(set(args.project))

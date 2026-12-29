@@ -5,19 +5,47 @@ from datetime import timedelta
 from .common import download, media, record, text_file
 
 
+def transcript_from_vtt(raw: bytes) -> str:
+    text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    if not re.match(r"^WEBVTT(?:[ \t].*)?\n", text):
+        raise ValueError("Zoom transcript is not WEBVTT")
+    cues = []
+    for block in re.split(r"\n[ \t]*\n", text):
+        lines = block.splitlines()
+        # Remove only cue IDs/header metadata. Preserve timestamps and every
+        # utterance line, including numeric-only utterances and speaker tags.
+        if lines and lines[0].startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
+            continue
+        timing = next((i for i, line in enumerate(lines[:2]) if " --> " in line), None)
+        if timing is not None and len(lines) > timing + 1:
+            cues.append("\n".join(lines[timing:]))
+    if not cues:
+        raise ValueError("Zoom transcript has no speech cues")
+    return "\n\n".join(cues) + "\n"
+
+
 def meetings(client, start, end, headers):
+    def fetch(params):
+        return (
+            client.get(
+                "https://api.zoom.us/v2/accounts/me/recordings", params=params, headers=headers
+            )
+            .raise_for_status()
+            .json()
+        )
+
+    return iter_recordings(fetch, start, end)
+
+
+def iter_recordings(fetch_page, start, end):
     while start <= end:
         until = min(end, start + timedelta(days=27))
         params = {"from": str(start), "to": str(until), "page_size": 300}
         seen = set()
         while True:
-            page = (
-                client.get(
-                    "https://api.zoom.us/v2/accounts/me/recordings", params=params, headers=headers
-                )
-                .raise_for_status()
-                .json()
-            )
+            page = fetch_page(dict(params))
+            if not isinstance(page.get("meetings"), list):
+                raise TypeError("Invalid Zoom inventory")
             yield from page["meetings"]
             token = page.get("next_page_token")
             if not token:
@@ -67,20 +95,7 @@ def load(args, client):
                 raise ValueError("Incomplete Zoom file")
             if speech:
                 vtt = data.decode("utf-8-sig")
-                if not vtt.startswith("WEBVTT") or " --> " not in vtt:
-                    raise ValueError("Invalid Zoom transcript")
-                cues = []
-                for block in re.split(r"\n[ \t]*\n", vtt.replace("\r\n", "\n").replace("\r", "\n")):
-                    lines = block.splitlines()
-                    if not lines or lines[0].startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
-                        continue
-                    for i, line in enumerate(lines[:2]):
-                        if " --> " in line and len(lines) > i + 1:
-                            cues.append("\n".join(lines[i:]))
-                            break
-                if not cues:
-                    raise ValueError("Missing Zoom cues")
-                parts.append("\n\n".join(cues) + "\n")
+                parts.append(transcript_from_vtt(data))
                 files.append(
                     dict(
                         text_file(vtt, f"subtitles-{f['id']}.vtt"),
