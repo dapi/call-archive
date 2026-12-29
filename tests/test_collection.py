@@ -1,0 +1,210 @@
+"""Offline examples of the regular collection contract."""
+
+from datetime import date, timedelta
+
+import httpx
+import pytest
+
+from loaders.__main__ import parse
+from loaders.collection import RangeUnavailable, collect, read_status
+from loaders.common import record, submit, text_file
+
+
+def day(number):
+    return date(2026, 3, 1) + timedelta(days=number - 1)
+
+
+class Inventory:
+    """Stable date bounds; page tokens are local to each enumeration."""
+
+    def __init__(self):
+        self.rows = [(1, "first")]
+        self.windows = []
+        self.oldest = day(1)
+
+    def __call__(self, start, end):
+        self.windows.append((start, end))
+        if start < self.oldest:
+            raise RangeUnavailable("private provider details")
+        rows = [(d, key) for d, key in sorted(self.rows) if start <= day(d) <= end]
+        for offset in range(0, len(rows), 2):
+            for d, key in rows[offset : offset + 2]:
+                yield record(key, "Synthetic", f"{day(d)}T12:00:00Z", [text_file("Synthetic")])
+
+
+def test_outage_partial_page_retry_and_late_record(tmp_path):
+    inventory = Inventory()
+    state = tmp_path / "collection.sqlite"
+    args = parse(["zoom", "--scope", "demo", "--apply"])
+    cards, operations, deliveries = {}, {}, []
+    fail_verification = False
+
+    def archive(request):
+        import hashlib
+        import json
+
+        data = json.loads(request.content)
+        if request.url.path == "/import_call":
+            key = "/".join(data[field] for field in ("authority", "scope", "native_id"))
+            deliveries.append(data["native_id"])
+            if data["operation_id"] not in operations:
+                assert key not in cards
+                operations[data["operation_id"]] = key
+                (file,) = data["artifacts"]
+                cards[key] = {
+                    "artifacts": [
+                        {
+                            "name": file["name"],
+                            "role": file["role"],
+                            "id": key,
+                            "sha256": hashlib.sha256(file["text"].encode()).hexdigest(),
+                        }
+                    ]
+                }
+            assert operations[data["operation_id"]] == key
+            return httpx.Response(200, json={"call_id": key})
+        assert request.url.path == "/get_call"
+        if data["key"] == "zoom/demo/in-gap" and fail_verification:
+            return httpx.Response(503, text="private archive details")
+        return httpx.Response(200, json=cards[data["key"]])
+
+    with httpx.Client(
+        base_url="https://archive.example", transport=httpx.MockTransport(archive)
+    ) as api:
+
+        def run(end):
+            return collect(
+                state,
+                source="zoom",
+                scope="demo",
+                since=day(1),
+                until=end,
+                overlap_days=2,
+                enumerate_records=inventory,
+                submit_record=lambda item: submit(api, args, item),
+            )
+
+        assert run(day(3)).checked_until == str(day(3))
+        inventory.rows += [(10, "in-gap"), (24, "after-gap")]
+        fail_verification = True
+        failed = run(day(25))
+        assert failed.checked_until == str(day(3))
+        assert failed.attempted_since == str(day(2)) and failed.attempted_until == str(day(25))
+        assert failed.lag_days == 22 and failed.error == "submission:HTTPStatusError"
+        assert deliveries == ["first", "in-gap"]  # wrote the record, but did not verify it
+        assert read_status(state, source="zoom", scope="demo") == failed
+
+        fail_verification = False
+        assert run(day(26)).checked_since == str(day(2))
+        # Appears after the previous successful run, inside its overlap.
+        inventory.rows.append((25, "late"))
+        status = run(day(27))
+        assert status.checked_since == str(day(25)) and status.checked_until == str(day(27))
+        assert status.lag_days == 0 and status.error is None
+        assert inventory.windows == [
+            (day(1), day(3)),
+            (day(2), day(25)),
+            (day(2), day(26)),
+            (day(25), day(27)),
+        ]
+        assert deliveries == ["first", "in-gap", "in-gap", "after-gap", "late"]
+        assert set(cards) == {
+            f"zoom/demo/{key}" for key in ("first", "in-gap", "after-gap", "late")
+        }
+
+
+def test_unavailable_range_is_not_skipped_and_state_is_scoped(tmp_path):
+    inventory = Inventory()
+    state = tmp_path / "collection.sqlite"
+
+    def run(end, source="sample", scope="one", since=None, overlap=2):
+        return collect(
+            state,
+            source=source,
+            scope=scope,
+            since=since or day(1),
+            until=end,
+            overlap_days=overlap,
+            enumerate_records=inventory,
+            submit_record=lambda _: None,
+        )
+
+    assert read_status(state, source="sample", scope="one") is None
+    assert not state.exists()
+    assert run(day(4)).error is None
+    inventory.oldest = day(8)
+    blocked = run(day(20))
+    assert blocked.error == "range_unavailable"
+    assert blocked.checked_since == str(day(1)) and blocked.checked_until == str(day(4))
+    assert blocked.attempted_since == str(day(3)) and blocked.attempted_until == str(day(20))
+    assert blocked.lag_days == 16
+    with pytest.raises(ValueError):
+        run(day(21), since=day(8))
+    with pytest.raises(ValueError):
+        run(day(19))
+    assert read_status(state, source="sample", scope="one") == blocked
+    assert run(day(21), scope="two", since=day(8)).error is None
+    assert run(day(21), source="other", since=day(8)).error is None
+    assert read_status(state, source="sample", scope="one") == blocked
+    inventory.oldest = day(1)
+    assert run(day(21), overlap=1).checked_since == str(day(3))
+
+
+def test_pagination_failure_after_yield_leaves_initial_range_unchecked(tmp_path):
+    state = tmp_path / "collection.sqlite"
+    inventory = Inventory()
+    delivered = []
+
+    def broken(start, end):
+        yield from inventory(start, end)
+        raise ConnectionError("private URL")
+
+    def run(end, enumerate_records):
+        return collect(
+            state,
+            source="sample",
+            scope="one",
+            since=day(1),
+            until=end,
+            overlap_days=1,
+            enumerate_records=enumerate_records,
+            submit_record=lambda item: delivered.append(item["native_id"]),
+        )
+
+    failed = run(day(16), broken)
+    assert failed.checked_since is None and failed.checked_until is None
+    assert failed.lag_days == 16 and failed.error == "enumeration:ConnectionError"
+    assert run(day(17), inventory).checked_since == str(day(1))
+    assert delivered == ["first", "first"]
+
+
+def test_interrupt_preserves_previous_checkpoint(tmp_path):
+    state = tmp_path / "collection.sqlite"
+    inventory = Inventory()
+
+    def interrupted(_):
+        raise KeyboardInterrupt
+
+    def run(end, write):
+        return collect(
+            state,
+            source="sample",
+            scope="one",
+            since=day(1),
+            until=end,
+            overlap_days=1,
+            enumerate_records=inventory,
+            submit_record=write,
+        )
+
+    before = run(day(3), lambda _: None)
+    inventory.rows.append((20, "after-outage"))
+    with pytest.raises(KeyboardInterrupt):
+        run(day(21), interrupted)
+    assert read_status(state, source="sample", scope="one") == before
+    delivered = []
+    assert run(day(22), lambda item: delivered.append(item["native_id"])).checked_until == str(
+        day(22)
+    )
+    assert inventory.windows[-2:] == [(day(3), day(21)), (day(3), day(22))]
+    assert delivered == ["after-outage"]

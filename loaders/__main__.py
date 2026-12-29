@@ -1,8 +1,12 @@
 """One source per invocation. Credentials and source content never go to stdout."""
 
 import argparse
+import json
 import os
+import sqlite3
 import sys
+from copy import copy
+from dataclasses import asdict
 from datetime import UTC, date, datetime, timedelta
 from itertools import islice
 from pathlib import Path
@@ -12,6 +16,7 @@ import httpx
 from archive.cli import archive_url
 
 from . import krisp, local, mymeet, telegram, voice_memos, youtube, zoom
+from .collection import RangeUnavailable, collect, read_status
 from .common import submit
 
 SOURCES = {
@@ -28,6 +33,12 @@ SOURCES = {
 def parse(argv=None):
     cli = argparse.ArgumentParser(description="Архив звонков. Без --apply только проверка.")
     commands = cli.add_subparsers(dest="source", required=True)
+    status = commands.add_parser("collection-status", help="Показать локальный checkpoint")
+    status.add_argument("checkpoint", type=Path)
+    status.add_argument("provider", choices=("zoom",))
+    status.add_argument("--scope", required=True)
+    today = datetime.now(UTC).date()
+    yesterday = today - timedelta(days=1)
     for name in SOURCES:
         sub = commands.add_parser(name)
         identity = sub.add_mutually_exclusive_group(required=True)
@@ -53,14 +64,21 @@ def parse(argv=None):
         )
         sub.add_argument("--apply", action="store_true", help="Записать в архив")
         sub.add_argument("--asr", action="store_true", help="Запросить ASR для записи без текста")
-        sub.add_argument("--limit", type=int, default=10)
-        sub.add_argument("--offset", type=int, default=0)
+        sub.add_argument("--limit", type=int)
+        sub.add_argument("--offset", type=int)
+        if name == "zoom":
+            sub.add_argument("--checkpoint", type=Path, help="SQLite для регулярного сбора")
+            sub.add_argument("--overlap-days", type=int, help="Дней перекрытия (по умолчанию 14)")
+            sub.add_argument(
+                "--available-since",
+                type=date.fromisoformat,
+                help="Подтверждённая нижняя граница доступной истории",
+            )
         if name in ("zoom", "mymeet", "youtube"):
             sub.add_argument("--media", action="store_true", help="Скачать также аудио и видео")
         if name in ("zoom", "krisp"):
-            today = datetime.now(UTC).date()
-            sub.add_argument("--since", type=date.fromisoformat, default=today - timedelta(days=13))
-            sub.add_argument("--until", type=date.fromisoformat, default=today)
+            sub.add_argument("--since", type=date.fromisoformat)
+            sub.add_argument("--until", type=date.fromisoformat)
         if name in ("voice-memos", "youtube"):
             sub.add_argument("folder", type=Path)
         if name == "local":
@@ -70,8 +88,32 @@ def parse(argv=None):
             sub.add_argument("--file", type=Path)
             sub.add_argument("--transcript", type=Path)
     args = cli.parse_args(argv)
-    if args.limit < 1 or args.offset < 0 or (args.scope is not None and not args.scope.strip()):
-        cli.error("Нужны положительный лимит и непустой scope")
+    if args.scope is not None and not args.scope.strip():
+        cli.error("Нужен непустой scope")
+    if args.source == "collection-status":
+        return args
+    args.checkpoint = getattr(args, "checkpoint", None)
+    if args.checkpoint:
+        if not (args.scope and args.apply and args.since and args.available_since):
+            cli.error("Для --checkpoint нужны --scope, --apply, --since и --available-since")
+        if args.limit is not None or args.offset is not None:
+            cli.error("--checkpoint нельзя сочетать с --limit или --offset")
+        if args.overlap_days is None:
+            args.overlap_days = 14
+        args.until = args.until or yesterday
+        if args.overlap_days < 1 or args.until > yesterday:
+            cli.error("Нужны положительное перекрытие и завершённые дни UTC")
+    elif args.source == "zoom" and (args.overlap_days is not None or args.available_since):
+        cli.error("--overlap-days и --available-since требуют --checkpoint")
+    if args.limit is None:
+        args.limit = 10
+    if args.offset is None:
+        args.offset = 0
+    if args.limit < 1 or args.offset < 0:
+        cli.error("Нужны положительный лимит и неотрицательное смещение")
+    if hasattr(args, "since"):
+        args.since = args.since or today - timedelta(days=13)
+        args.until = args.until or today
     if hasattr(args, "since") and args.since > args.until:
         cli.error("Неверный диапазон дат")
     if args.source == "local" and not (args.file or args.transcript):
@@ -79,8 +121,26 @@ def parse(argv=None):
     return args
 
 
+def print_status(status):
+    yesterday = datetime.now(UTC).date() - timedelta(days=1)
+    print(json.dumps(dict(asdict(status), lag_days=status.lag_at(yesterday)), ensure_ascii=False))
+
+
 def main(argv=None):
     args = parse(argv)
+    if args.source == "collection-status":
+        try:
+            status = read_status(args.checkpoint, source=args.provider, scope=args.scope)
+        except (OSError, sqlite3.Error) as error:  # Do not print local paths.
+            print(f"{args.provider}: {type(error).__name__}", file=sys.stderr)
+            return 1
+        if status is None:
+            print(
+                json.dumps({"source": args.provider, "scope": args.scope, "error": "no_checkpoint"})
+            )
+            return 1
+        print_status(status)
+        return int(status.error is not None)
     required = {
         "telegram": ["TGCLI_SAVED_MESSAGES_CHAT_ID"],
         "mymeet": ["MYMEET_API_KEY"],
@@ -104,6 +164,27 @@ def main(argv=None):
             httpx.Client(timeout=120, trust_env=False) as provider,
             httpx.Client(base_url=url, headers=headers, timeout=180, trust_env=False) as api,
         ):
+            if args.checkpoint:
+
+                def inventory(start, end):
+                    if start < args.available_since:
+                        raise RangeUnavailable
+                    window = copy(args)
+                    window.since, window.until = start, end
+                    yield from zoom.load(window, provider, require_complete=True)
+
+                status = collect(
+                    args.checkpoint,
+                    source=args.source,
+                    scope=args.scope,
+                    since=args.since,
+                    until=args.until,
+                    overlap_days=args.overlap_days,
+                    enumerate_records=inventory,
+                    submit_record=lambda item: submit(api, args, item),
+                )
+                print_status(status)
+                return int(status.error is not None)
             items = SOURCES[args.source].load(args, provider)
             offset = 0 if args.source == "telegram" else args.offset
             for item in islice(items, offset, offset + args.limit):
