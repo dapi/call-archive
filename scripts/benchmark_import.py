@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,12 @@ BLOCK = bytes(1024**2)
 def blocks(mib):
     for _ in range(mib):
         yield BLOCK
+
+
+def paired_media(case, index, mib):
+    # Generate outside the timed phase. Both transports receive identical bytes.
+    rng = random.Random(f"{case}/{index}")
+    return tuple(rng.randbytes(len(BLOCK)) for _ in range(mib))
 
 
 def serve(args):
@@ -78,8 +85,30 @@ def serve(args):
         with active(kind):
             time.sleep(seconds)
 
+    @contextmanager
+    def transfer():
+        with active("upload"):
+            yield
+            with lock:
+                activity["writes"] += 1
+
     if args.minio_port:
+        activity["writes"] = 0
         verify = media.verified_object
+        make_client = media.s3
+
+        def measured_client():
+            client = make_client()
+            put = client.upload_fileobj
+
+            def measured_put(*a, **kw):
+                with transfer():
+                    return put(*a, **kw)
+
+            client.upload_fileobj = measured_put
+            return client
+
+        media.s3 = measured_client
 
         def verify_minio(locator, sha, length):
             with active("verify"):
@@ -106,7 +135,8 @@ def serve(args):
         delay("asr", args.asr_delay)
         return TEXT
 
-    media.upload = upload
+    if not args.minio_port:
+        media.upload = upload
     search.embed = embed
     asr.transcribe = transcribe
 
@@ -117,8 +147,9 @@ def serve(args):
         if request.headers.get("Authorization") != f"Bearer {TOKEN}":
             raise HTTPException(401)
         if args.minio_port:
-            with active("upload"):
-                return await stream_minio(request, media.s3, size, expected)
+            digest = request.headers["X-Benchmark-SHA256"] if args.case_id else expected
+            with transfer():
+                return await stream_minio(request, media.s3, size, digest)
         name = uuid4().hex
         received = 0
         sha = hashlib.sha256()
@@ -206,8 +237,8 @@ async def stream_minio(request, client_factory, size, expected):
                 await s3_call("abort_multipart_upload", UploadId=upload_id)
 
 
-def p95(values):
-    return sorted(values)[math.ceil(len(values) * 0.95) - 1]
+def percentile(values, fraction):
+    return sorted(values)[math.ceil(len(values) * fraction) - 1]
 
 
 def wait_for(check, timeout=45):
@@ -293,19 +324,21 @@ def benchmark(args, dsn, objects):
                 except httpx.ConnectError:
                     return False
 
-            def ingest(key, **source):
+            def payload_for(key, **source):
                 artifacts = [{"role": "transcript", "name": "text.txt", "text": TEXT}]
                 if source:
                     artifacts.append(
                         {"role": "audio", "name": "audio.wav", "mime": "audio/wav", **source}
                     )
-                return post(
-                    "import_call",
-                    operation_id=key,
-                    authority="synthetic",
-                    native_id=key,
-                    artifacts=artifacts,
-                )
+                return {
+                    "operation_id": key,
+                    "authority": "synthetic",
+                    "native_id": key,
+                    "artifacts": artifacts,
+                }
+
+            def ingest(key, **source):
+                return post("import_call", **payload_for(key, **source))
 
             def queue(ident, result):
                 post(
@@ -316,7 +349,8 @@ def benchmark(args, dsn, objects):
                 )
 
             def phase(workload=None):
-                latencies, samples, rss_samples = [], [], []
+                searches, samples, rss_samples = [], [], []
+                windows = []
                 started = time.monotonic()
                 stop = threading.Event()
 
@@ -344,18 +378,41 @@ def benchmark(args, dsn, objects):
                         for _ in range(args.searches):
                             start = time.monotonic()
                             post("search_calls", query="синтетический маяк", limit=5)
-                            latencies.append((time.monotonic() - start) * 1000)
+                            searches.append((start, time.monotonic()))
                         for job in load:
-                            job.result()
+                            windows.extend(job.result())
                     finally:
                         stop.set()
                         sampler.result()
                         memory_sampler.result()
+                latencies = [(end - start) * 1000 for start, end in searches]
+                during = [
+                    (end - start) * 1000
+                    for start, end in searches
+                    if any(start < b and end > a for a, b in windows)
+                ]
+                extra = {}
+                if windows:
+                    if args.case_id and max(a for a, _ in windows) >= min(b for _, b in windows):
+                        raise RuntimeError("Paired imports did not overlap")
+                    if not during:
+                        raise RuntimeError("No searches overlapped imports")
+                    extra = {
+                        "import_seconds": [round(b - a, 3) for a, b in windows],
+                        "import_span_seconds": round(
+                            max(b for _, b in windows) - min(a for a, _ in windows), 3
+                        ),
+                        "overlap_searches": len(during),
+                        "overlap_p95_ms": round(percentile(during, 0.95), 1),
+                        "overlap_p99_ms": round(percentile(during, 0.99), 1),
+                    }
                 return {
+                    **extra,
                     "phase_seconds": round(time.monotonic() - started, 2),
                     "import_429": len(overloads),
                     "searches": len(latencies),
-                    "search_p95_ms": round(p95(latencies), 1),
+                    "search_p95_ms": round(percentile(latencies, 0.95), 1),
+                    "search_p99_ms": round(percentile(latencies, 0.99), 1),
                     "rss_peak_mib": round(max(rss_samples) / 1024, 1),
                     "pool_busy_peak": max(s["busy"] for s in samples),
                     "pool_capacity": samples[0]["pool_max"],
@@ -377,11 +434,32 @@ def benchmark(args, dsn, objects):
             idle = phase()
             # Buffered client payload is in this driver process, not the measured API RSS.
             binary = None
-            if args.mode == "base64":
+            if args.mode == "base64" and not args.case_id:
                 binary = base64.b64encode(bytes(args.media_mib * len(BLOCK))).decode()
             sha = hashlib.sha256()
             for block in blocks(args.media_mib):
                 sha.update(block)
+            prepared, hashes = [], []
+            if args.case_id:
+                for i in range(args.parallel):
+                    chunks = paired_media(args.case_id, i, args.media_mib)
+                    digest = hashlib.sha256()
+                    for chunk in chunks:
+                        digest.update(chunk)
+                    hashes.append(digest.hexdigest())
+                    if args.mode == "base64":
+                        payload = payload_for(
+                            f"load-{i}-0",
+                            base64_data=base64.b64encode(b"".join(chunks)).decode(),
+                            sha256=hashes[-1],
+                        )
+                        prepared.append(
+                            client.build_request("POST", "/v1/import_call", json=payload)
+                        )
+                        del payload
+                    else:
+                        prepared.append(chunks)
+                    del chunks
             client.post("/benchmark-mixed").raise_for_status()
             seed = ingest("asr-seed", base64_data="AA==")
             queue("asr-seed-job", seed)
@@ -392,36 +470,68 @@ def benchmark(args, dsn, objects):
 
             wait_for(background_active)
 
+            before = client.get("/benchmark-metrics").raise_for_status().json().get("writes", 0)
+            barrier = threading.Barrier(args.parallel, timeout=30)
+
             def mixed_worker(i):
+                windows = []
+                barrier.wait()
                 for n in range(args.imports):
                     key = f"load-{i}-{n}"
+                    started = time.monotonic()
                     if args.mode == "base64":
-                        source = {"base64_data": binary}
+                        if args.case_id:
+                            result = client.send(prepared[i]).raise_for_status().json()
+                        else:
+                            result = ingest(key, base64_data=binary)
                     else:
                         locator = {"uri": "s3://synthetic/sources/preloaded", "version_id": "1"}
+                        expected = hashes[i] if args.case_id else sha.hexdigest()
                         if args.mode == "stream":
                             locator = (
                                 client.put(
                                     "/benchmark-stream",
-                                    content=blocks(args.media_mib),
-                                    headers={"Content-Type": "application/octet-stream"},
+                                    content=iter(prepared[i])
+                                    if args.case_id
+                                    else blocks(args.media_mib),
+                                    headers={
+                                        "Content-Type": "application/octet-stream",
+                                        "X-Benchmark-SHA256": expected,
+                                    },
                                 )
                                 .raise_for_status()
                                 .json()
                             )
-                        source = {
-                            "locator": locator,
-                            "sha256": sha.hexdigest(),
-                            "size": args.media_mib * len(BLOCK),
-                        }
-                    queue("asr-" + key, ingest(key, **source))
+                        result = ingest(
+                            key, locator=locator, sha256=expected, size=args.media_mib * len(BLOCK)
+                        )
+                    windows.append((started, time.monotonic()))
+                    queue("asr-" + key, result)
+                return windows
 
             mixed = phase(mixed_worker)
-            print(json.dumps({"mode": args.mode, "idle": idle, "mixed": mixed}, indent=2))
+            if args.minio_port:
+                after = client.get("/benchmark-metrics").raise_for_status().json()["writes"]
+                mixed["minio_writes"] = after - before
+                if after - before != args.parallel * args.imports:
+                    raise RuntimeError("Missing MinIO writes. Use a fresh case ID or bucket.")
+            print(
+                json.dumps(
+                    {
+                        "mode": args.mode,
+                        "case": args.case_id,
+                        "sha256": hashes,
+                        "idle": idle,
+                        "mixed": mixed,
+                    },
+                    indent=2,
+                )
+            )
             if not mixed["all_three_active_samples"]:
                 raise RuntimeError("No overlap sampled; increase the synthetic delay or workload")
             if (
                 args.minio_port
+                and not args.case_id
                 and args.parallel >= 2
                 and not mixed["two_uploads_with_index_asr_samples"]
             ):
@@ -438,8 +548,9 @@ def benchmark(args, dsn, objects):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("base64", "stream", "locator"), default="base64")
+    parser.add_argument("--minio-port", type=int, help="Use disposable loopback MinIO")
     parser.add_argument(
-        "--minio-port", type=int, help="Use disposable loopback MinIO in stream mode"
+        "--case-id", help="Deterministic paired MinIO input set, one file per worker"
     )
     parser.add_argument("--objects", help=argparse.SUPPRESS)
     parser.add_argument("--port", required=True, type=int)
@@ -457,8 +568,12 @@ def main():
     parser.add_argument("--mixed-index-delay", type=float, help="Override index delay after warmup")
     parser.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.minio_port and args.mode != "stream":
-        parser.error("--minio-port requires --mode stream")
+    if args.minio_port and args.mode == "locator":
+        parser.error("--minio-port supports base64 and stream")
+    if args.minio_port and args.mode == "base64" and not args.case_id:
+        parser.error("MinIO base64 requires --case-id to avoid deduplication")
+    if args.case_id and (not args.minio_port or args.imports != 1 or args.parallel != 2):
+        parser.error("--case-id requires --minio-port --parallel 2 --imports 1")
     if args.mixed_index_delay is None:
         args.mixed_index_delay = args.index_delay
     if args.serve:
