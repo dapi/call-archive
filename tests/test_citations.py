@@ -4,15 +4,16 @@ from archive import search
 from archive.api import app
 
 
-def ingest(clients, text):
+def ingest(clients, text, operation_id="citation"):
     return (
         clients(
             0,
             "import_call",
             authority="synthetic",
             native_id="citation",
-            operation_id="citation",
+            operation_id=operation_id,
             projects=["a"],
+            preferred="raw.txt",
             artifacts=[{"role": "transcript", "name": "raw.txt", "text": text}],
         )
         .raise_for_status()
@@ -95,8 +96,8 @@ def test_citations_at_chunk_boundaries_and_after_reindex(clients):
     # Simulate line metadata left by the former splitter on an existing index.
     with app.state.pool.connection() as db:
         db.execute(
-            "UPDATE chunks SET end_line=CASE WHEN offset_chars=0 THEN 2 ELSE 4 END "
-            "WHERE artifact_id=%s",
+            "UPDATE chunks SET start_line=CASE WHEN offset_chars=0 THEN 1 ELSE 2 END, "
+            "end_line=CASE WHEN offset_chars=0 THEN 2 ELSE 4 END WHERE artifact_id=%s",
             (version,),
         )
     issued = check()
@@ -111,7 +112,8 @@ def test_citations_at_chunk_boundaries_and_after_reindex(clients):
                 "VALUES (%s,%s,%s,%s,%s)",
                 [(version, *part) for part in search.segments(text)],
             )
-        search.index_terms(db)
+        db.execute("DELETE FROM term_windows WHERE artifact_id=%s", (version,))
+        assert search.index_terms(db) == 1
     assert check() == issued
     assert read(clients, old_uri) == old_quote
     assert clients(1, original).content == text.encode()
@@ -125,3 +127,28 @@ def test_chunk_ending_between_cr_and_lf(clients):
     assert hit["passage"].endswith("\r")
     assert (hit["start_line"], hit["end_line"]) == (1, 1)
     assert read(clients, hit["uri"])["text"] == text[:2601]
+
+
+def test_citation_stays_on_original_version_after_preferred_changes(clients):
+    # With no LF, both URI formats number the matching passage differently.
+    # Force the matched line range to be read in pages as well.
+    text = "Start\r" + "x " * 33_000 + "versionmarker\u2028Last"
+    call = ingest(clients, text)
+    hit = hit_for(clients, "versionmarker")
+    version = hit["version"]
+    assert hit["start_line"] > 1
+
+    replacement = "Replacement with versionmarker"
+    assert ingest(clients, replacement, operation_id="citation-v2") == call
+    assert hit_for(clients, "versionmarker")["version"] != version
+    assert read(clients, call)["text"] == replacement
+
+    legacy = f"archive://{call}/{version}#L1-L1"
+    for uri in (hit["uri"], legacy):
+        first = read(clients, uri)
+        assert first["next_offset"] == 64_000
+        second = read(clients, uri, offset=first["next_offset"])
+        assert first["version"] == second["version"] == version
+        assert second["next_offset"] is None
+        assert hit["passage"] in first["text"] + second["text"]
+    assert clients(1, f"original/{call}/{version}").content == text.encode()
