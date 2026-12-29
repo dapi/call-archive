@@ -67,6 +67,10 @@ def test_zoom_oauth_pages_and_cdn(monkeypatch):
 
     with httpx.Client(transport=httpx.MockTransport(reply)) as client:
         (item,) = zoom.load(options("zoom", *WINDOW, "--media"), client)
+        for streamed in zoom.load(options("zoom", *WINDOW, "--media", "--stream"), client):
+            path = streamed["artifacts"][2]["_source"]
+            assert path.read_bytes() == b"audio"
+        assert not path.exists()
     assert item["native_id"] == "id/1="
     assert [a["role"] for a in item["artifacts"]] == ["transcript", "subtitles", "audio"]
     assert item["artifacts"][0]["text"].endswith("Hello\n")
@@ -118,6 +122,10 @@ def test_mymeet_report_and_media(monkeypatch):
 
     with httpx.Client(transport=httpx.MockTransport(reply)) as client:
         (item,) = mymeet.load(options("mymeet", "--media"), client)
+        for streamed in mymeet.load(options("mymeet", "--media", "--stream"), client):
+            path = streamed["artifacts"][1]["_source"]
+            assert path.read_bytes() == b"movie"
+        assert not path.exists()
         assert item["artifacts"][0]["text"] == "[0:05] A: Hello\n"
         assert item["artifacts"][1]["role"] == "video"
         assert "signature" not in str(item)
@@ -155,6 +163,8 @@ def test_telegram_only_supported_media(monkeypatch):
     monkeypatch.setattr(telegram, "run", invoke)
     items = list(telegram.load(options("telegram"), None))
     assert [i["artifacts"][0]["role"] for i in items] == ["audio", "video"]
+    for streamed in telegram.load(options("telegram", "--stream"), None):
+        assert streamed["artifacts"][0]["_source"].read_bytes() == b"fixture"
     assert all(not path.exists() for path in downloads)
 
 
@@ -320,3 +330,57 @@ def test_shared_krisp_retry_and_fallback(monkeypatch):
     monkeypatch.setattr(krisp, "run", invoke)
     monkeypatch.setenv("KRISP_MAX_ATTEMPTS", "2")
     assert krisp.extract_transcript(krisp.get_documents(["demo"])["demo"]) == "## Transcript\n123\n"
+
+
+def test_streaming_loader_does_not_buffer_or_send_paths(tmp_path, monkeypatch):
+    import hashlib
+    from uuid import uuid4
+
+    path = tmp_path / "private-name.wav"
+    body = b"x" * (1024**2 + 13)
+    path.write_bytes(body)
+    args = options(
+        "local",
+        "--stream",
+        "--id",
+        "recording",
+        "--file",
+        path,
+        "--title",
+        "Test",
+        "--recorded-at",
+        STAMP,
+    )
+    sha = hashlib.sha256(body).hexdigest()
+    receipt = {"upload_id": str(uuid4()), "sha256": sha, "size": len(body)}
+    operations = []
+
+    class API:
+        def put(self, operation, content, headers):
+            assert operation == "uploads" and headers["X-Content-SHA256"] == sha
+            assert [len(c) for c in content] == [1024**2, 13]
+            return httpx.Response(200, json=receipt, request=httpx.Request("PUT", "http://test"))
+
+        def post(self, operation, json):
+            if operation == "import_call":
+                assert str(path) not in str(json) and "base64_data" not in str(json)
+                assert json["artifacts"][0]["upload_id"] == receipt["upload_id"]
+                operations.append(json["operation_id"])
+                result = {"call_id": "call"}
+            else:
+                assert operation == "get_call"
+                result = {
+                    "preferred": None,
+                    "artifacts": [
+                        {"name": "recording.wav", "role": "audio", "sha256": sha, "id": "media"}
+                    ],
+                }
+            return httpx.Response(200, json=result, request=httpx.Request("POST", "http://test"))
+
+    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("buffered the file"))
+    item = next(local.load(args, None))
+    assert submit(None, args, item) == "preview"
+    args.apply = True
+    for _ in range(2):
+        assert submit(API(), args, item) == "verified"
+    assert len(set(operations)) == 1

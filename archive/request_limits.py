@@ -1,6 +1,18 @@
-"""ASGI admission control before FastAPI buffers and parses JSON."""
+"""ASGI admission control before JSON parsing or streaming to S3."""
 
 from starlette.responses import JSONResponse
+
+
+def too_large_response(limit):
+    return JSONResponse(
+        {
+            "detail": f"Лимит тела HTTP-запроса: {limit} байт",
+            "code": "request_too_large",
+            "max_request_bytes": limit,
+        },
+        413,
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 class BodyTooLarge(Exception):
@@ -12,7 +24,7 @@ class RequestLimits:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["method"] != "POST":
+        if scope["type"] != "http" or scope["method"] not in {"POST", "PUT"}:
             await self.app(scope, receive, send)
             return
         path = scope["path"].rstrip("/")
@@ -24,23 +36,7 @@ class RequestLimits:
             return
         state = scope["app"].state
         limit = state.max_request_bytes
-        slots = state.import_slots if path == "/v1/import_call" else None
-
-        async def reject(status, code, detail, **extra):
-            headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
-            if status == 429:
-                headers["Retry-After"] = "1"
-            await JSONResponse({"detail": detail, "code": code, **extra}, status, headers)(
-                scope, receive, send
-            )
-
-        async def too_large():
-            await reject(
-                413,
-                "request_too_large",
-                f"Лимит тела HTTP-запроса: {limit} байт",
-                max_request_bytes=limit,
-            )
+        slots = state.import_slots if path in {"/v1/import_call", "/v1/uploads"} else None
 
         for name, value in scope["headers"]:
             if name == b"content-length":
@@ -48,11 +44,22 @@ class RequestLimits:
                 length = value.strip().lstrip(b"0") or b"0"
                 maximum = str(limit).encode()
                 if length.isdigit() and (len(length), length) > (len(maximum), maximum):
-                    await too_large()
+                    await too_large_response(limit)(scope, receive, send)
                     return
 
         if slots is not None and slots.locked():
-            await reject(429, "import_busy", "Все слоты импорта заняты. Повторите тот же запрос.")
+            await JSONResponse(
+                {
+                    "detail": "Все слоты импорта заняты. Повторите тот же запрос.",
+                    "code": "import_busy",
+                },
+                429,
+                headers={
+                    "Cache-Control": "private, no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "Retry-After": "1",
+                },
+            )(scope, receive, send)
             return
 
         # FastAPI may catch receive exceptions and emit a 400. Replace that response at
@@ -84,4 +91,4 @@ class RequestLimits:
             if slots is not None:
                 slots.release()
         if exceeded:
-            await too_large()
+            await too_large_response(limit)(scope, receive, send)

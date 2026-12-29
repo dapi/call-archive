@@ -21,6 +21,14 @@ CREATE INDEX IF NOT EXISTS calls_by_date ON calls(recorded_at DESC NULLS LAST, i
 ALTER TABLE calls ADD COLUMN IF NOT EXISTS derived jsonb NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS calls_by_project ON calls USING gin(projects);
 
+CREATE TABLE IF NOT EXISTS media_uploads (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    actor text NOT NULL,
+    sha256 text NOT NULL,
+    size bigint NOT NULL CHECK (size > 0),
+    locator jsonb NOT NULL,
+    UNIQUE(actor,sha256,size)
+);
 CREATE TABLE IF NOT EXISTS artifacts (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     call_id uuid NOT NULL REFERENCES calls,

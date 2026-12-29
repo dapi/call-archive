@@ -19,7 +19,7 @@ def clients(monkeypatch):
         assert db.info.dbname == "archive_test"
         db.execute("CREATE EXTENSION IF NOT EXISTS vector")
         db.execute(Path("archive/schema.sql").read_text())
-        db.execute("TRUNCATE meetings,operations,asr_jobs CASCADE")
+        db.execute("TRUNCATE meetings,operations,asr_jobs,media_uploads CASCADE")
     monkeypatch.setenv("DATABASE_URL", url)
     monkeypatch.delenv("MAX_REQUEST_BYTES", raising=False)
     monkeypatch.delenv("IMPORT_CONCURRENCY", raising=False)
@@ -44,4 +44,12 @@ def clients(monkeypatch):
                 return client.get("/v1/" + op, headers=headers)
             return client.post("/v1/" + op, json=kwargs, headers=headers)
 
+        def put(actor, content, headers):
+            return client.put(
+                "/v1/uploads",
+                content=content,
+                headers={"Authorization": "Bearer " + users[actor]["token"], **headers},
+            )
+
+        call.put = put
         yield call

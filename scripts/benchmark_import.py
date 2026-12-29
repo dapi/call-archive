@@ -93,6 +93,15 @@ def serve(args):
                 activity["writes"] += 1
 
     if args.minio_port:
+        from archive import uploads
+
+        receive = uploads.receive
+
+        async def measured_receive(*args):
+            with active("upload"):
+                return await receive(*args)
+
+        uploads.receive = measured_receive
         activity["writes"] = 0
         verify = media.verified_object
         make_client = media.s3
@@ -105,6 +114,16 @@ def serve(args):
                 with transfer():
                     return put(*a, **kw)
 
+            complete = client.complete_multipart_upload
+
+            def measured_complete(**kwargs):
+                result = complete(**kwargs)
+                with lock:
+                    activity["writes"] += 1
+                return result
+
+            if args.mode == "stream":
+                client.complete_multipart_upload = measured_complete
             client.upload_fileobj = measured_put
             return client
 
@@ -147,9 +166,7 @@ def serve(args):
         if request.headers.get("Authorization") != f"Bearer {TOKEN}":
             raise HTTPException(401)
         if args.minio_port:
-            digest = request.headers["X-Benchmark-SHA256"] if args.case_id else expected
-            with transfer():
-                return await stream_minio(request, media.s3, size, digest)
+            raise HTTPException(404)
         name = uuid4().hex
         received = 0
         sha = hashlib.sha256()
@@ -180,61 +197,6 @@ def serve(args):
             }
 
     uvicorn.run(api.app, host="127.0.0.1", port=args.port, access_log=False, log_level="error")
-
-
-async def stream_minio(request, client_factory, size, expected):
-    import anyio
-    from fastapi import HTTPException
-
-    client = await anyio.to_thread.run_sync(client_factory)
-    key = f"sources/{uuid4().hex}"
-    locator = {"Bucket": os.environ["S3_BUCKET"], "Key": key}
-
-    async def s3_call(method, **kwargs):
-        return await anyio.to_thread.run_sync(lambda: getattr(client, method)(**locator, **kwargs))
-
-    upload = await s3_call("create_multipart_upload")
-    upload_id = upload["UploadId"]
-    parts, buffer, sha = [], bytearray(), hashlib.sha256()
-    received = 0
-    part_size = 8 * len(BLOCK)
-
-    async def flush():
-        number = len(parts) + 1
-        result = await s3_call("upload_part", UploadId=upload_id, PartNumber=number, Body=buffer)
-        parts.append({"PartNumber": number, "ETag": result["ETag"]})
-        buffer.clear()
-
-    complete = False
-    try:
-        async for chunk in request.stream():
-            received += len(chunk)
-            if received > size:
-                raise HTTPException(413)
-            sha.update(chunk)
-            view = memoryview(chunk)
-            while view:
-                take = part_size - len(buffer)
-                buffer.extend(view[:take])
-                view = view[take:]
-                if len(buffer) == part_size:
-                    await flush()
-        if (sha.hexdigest(), received) != (expected, size):
-            raise HTTPException(422)
-        if buffer:
-            await flush()
-        result = await s3_call(
-            "complete_multipart_upload", UploadId=upload_id, MultipartUpload={"Parts": parts}
-        )
-        complete = True
-        version = result.get("VersionId")
-        if not version or version == "null":
-            raise RuntimeError("Benchmark MinIO bucket must be versioned")
-        return {"uri": f"s3://{locator['Bucket']}/{key}", "version_id": version}
-    finally:
-        if not complete:
-            with anyio.CancelScope(shield=True):
-                await s3_call("abort_multipart_upload", UploadId=upload_id)
 
 
 def percentile(values, fraction):
@@ -280,7 +242,7 @@ def benchmark(args, dsn, objects):
                 "actor": "benchmark",
                 "token": TOKEN,
                 "personal": True,
-                "permissions": ["read", "import", "asr", "migrate"],
+                "permissions": ["read", "import", "asr"] + ([] if args.minio_port else ["migrate"]),
             }
         ]
     )
@@ -485,26 +447,31 @@ def benchmark(args, dsn, objects):
                         else:
                             result = ingest(key, base64_data=binary)
                     else:
-                        locator = {"uri": "s3://synthetic/sources/preloaded", "version_id": "1"}
+                        source = {"uri": "s3://synthetic/sources/preloaded", "version_id": "1"}
                         expected = hashes[i] if args.case_id else sha.hexdigest()
                         if args.mode == "stream":
-                            locator = (
+                            source = (
                                 client.put(
-                                    "/benchmark-stream",
+                                    "/v1/uploads" if args.minio_port else "/benchmark-stream",
                                     content=iter(prepared[i])
                                     if args.case_id
                                     else blocks(args.media_mib),
                                     headers={
                                         "Content-Type": "application/octet-stream",
-                                        "X-Benchmark-SHA256": expected,
+                                        "X-Content-SHA256": expected,
+                                        "X-Content-Size": str(args.media_mib * len(BLOCK)),
                                     },
                                 )
                                 .raise_for_status()
                                 .json()
                             )
-                        result = ingest(
-                            key, locator=locator, sha256=expected, size=args.media_mib * len(BLOCK)
-                        )
+                        if not args.minio_port:
+                            source = {
+                                "locator": source,
+                                "sha256": expected,
+                                "size": args.media_mib * len(BLOCK),
+                            }
+                        result = ingest(key, **source)
                     windows.append((started, time.monotonic()))
                     queue("asr-" + key, result)
                 return windows
@@ -527,15 +494,14 @@ def benchmark(args, dsn, objects):
                     indent=2,
                 )
             )
-            if not mixed["all_three_active_samples"]:
-                raise RuntimeError("No overlap sampled; increase the synthetic delay or workload")
             if (
                 args.minio_port
-                and not args.case_id
-                and args.parallel >= 2
+                and args.mode == "stream"
                 and not mixed["two_uploads_with_index_asr_samples"]
             ):
                 raise RuntimeError("No simultaneous MinIO uploads alongside indexing and ASR")
+            if not mixed["all_three_active_samples"]:
+                raise RuntimeError("No overlap sampled; increase the synthetic delay or workload")
     finally:
         server.terminate()
         try:
@@ -570,8 +536,8 @@ def main():
     args = parser.parse_args()
     if args.minio_port and args.mode == "locator":
         parser.error("--minio-port supports base64 and stream")
-    if args.minio_port and args.mode == "base64" and not args.case_id:
-        parser.error("MinIO base64 requires --case-id to avoid deduplication")
+    if args.minio_port and not args.case_id:
+        args.case_id = "minio-" + uuid4().hex
     if args.case_id and (not args.minio_port or args.imports != 1 or args.parallel != 2):
         parser.error("--case-id requires --minio-port --parallel 2 --imports 1")
     if args.mixed_index_delay is None:

@@ -2,7 +2,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from .common import media, read, record, text_file
+from .common import file_media, read, record, text_file
 
 TELEMOST_TIMESTAMP = re.compile(
     r"(?P<day>\d{2})\.(?P<month>\d{2})\.(?P<year>\d{2}) "
@@ -36,5 +36,5 @@ def load(args, client):
     if args.transcript:
         files.append(text_file(read(args.transcript).decode("utf-8-sig")))
     if args.file:
-        files.append(media(read(args.file), "recording" + args.file.suffix.lower()))
+        files.append(file_media(args.file, "recording" + args.file.suffix.lower(), args))
     yield record(args.id, args.title, args.recorded_at, files)

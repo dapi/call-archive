@@ -38,6 +38,9 @@ def parse(argv=None):
         )
         identity.add_argument("--scope", help="Стабильный псевдоним аккаунта")
         sub.add_argument("--project", action="append", default=[])
+        sub.add_argument(
+            "--stream", action="store_true", help="Передавать медиа частями через PUT /v1/uploads"
+        )
         sub.add_argument("--apply", action="store_true", help="Записать в архив")
         sub.add_argument("--asr", action="store_true", help="Запросить ASR для записи без текста")
         sub.add_argument("--limit", type=int, default=10)

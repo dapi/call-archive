@@ -3,22 +3,25 @@ import hmac
 import json
 import logging
 import os
+import re
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
 
+import anyio
 import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import ValidationError
+from starlette.requests import ClientDisconnect
 
-from . import asr, media, search, store
+from . import asr, media, search, store, uploads
 from .models import TOOLS, Identity
-from .request_limits import RequestLimits
+from .request_limits import BodyTooLarge, RequestLimits, too_large_response
 
 log = logging.getLogger(__name__)
 
@@ -96,6 +99,10 @@ def auth(request: Request, authorization: str = Header(default="")):
 async def private(request, call_next):
     try:
         response = await call_next(request)
+    except ClientDisconnect:
+        response = Response(status_code=499)
+    except BodyTooLarge:
+        response = too_large_response(app.state.max_request_bytes)
     except psycopg.errors.UniqueViolation:
         response = JSONResponse({"detail": "Конфликт идентификаторов"}, 409)
     except Exception as exc:  # noqa: BLE001 - keep request and database details out of logs
@@ -140,6 +147,31 @@ HANDLERS = {
     "merge_meetings": store.merge,
     "retranscribe": lambda db, u, r: store.operation(db, u, r, store.queue_asr),
 }
+
+
+@app.put("/v1/uploads")
+async def upload(request: Request, user: Annotated[Identity, Depends(auth)]):
+    if "import" not in user.permissions:
+        raise HTTPException(403, "Недостаточно прав")
+    if (
+        request.headers.get("content-type", "").split(";")[0].strip().lower()
+        != "application/octet-stream"
+    ):
+        raise HTTPException(415, "Ожидается application/octet-stream")
+    sha = request.headers.get("x-content-sha256", "")
+    length = request.headers.get("x-content-size", "")
+    if not re.fullmatch("[0-9a-f]{64}", sha) or not re.fullmatch("[1-9][0-9]{0,18}", length):
+        raise HTTPException(422, "Нужны X-Content-SHA256 и X-Content-Size")
+    size = int(length)
+    if size > app.state.max_request_bytes:
+        return too_large_response(app.state.max_request_bytes)
+    locator = await uploads.receive(request.stream(), sha, size)
+
+    def save():
+        with app.state.pool.connection() as db:
+            return store.register_upload(db, user, sha, size, locator)
+
+    return await anyio.to_thread.run_sync(save)
 
 
 @app.post("/v1/{operation}")
