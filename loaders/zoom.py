@@ -3,7 +3,7 @@ import re
 from datetime import date, timedelta
 
 from .collection import RangeUnavailable
-from .common import download, media, record, text_file
+from .common import download, media, moment, record, text_file
 
 
 def transcript_from_vtt(raw: bytes) -> str:
@@ -42,31 +42,39 @@ def _identifier(value):
     return isinstance(value, str) and bool(value) and value == value.strip() and "\0" not in value
 
 
-def _in_range(row, start, end):
-    # A response for a different interval cannot establish a total for ours.
-    # Preserve evidence from meetings dated inside the requested window.
+def _started(row):
     try:
-        day = date.fromisoformat(row["start_time"][:10])
-    except (KeyError, TypeError, ValueError):
-        return True
-    return start <= day <= end
+        return moment(row["start_time"])
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        return None
 
 
-def _page_evidence(rows, inventory, start, until, matches, total, on_page):
-    # Persist evidence even if the envelope, page token or a later row fails.
-    observed = rows if isinstance(rows, list) else []
-    if not matches:
-        observed = [r for r in observed if _in_range(r, start, until)]
+def _observe_page(rows, inventory, start, until, matches, total, on_page):
+    # Zoom's envelope can be correct while one of its rows belongs to the
+    # next interval. It cannot stand in for a meeting in the current one.
+    observed = []
     new_ids = set()
     unknown = 0
-    for row in observed:
+    valid_dates = True
+    for row in rows if isinstance(rows, list) else ():
+        stamp = _started(row)
+        if stamp is None:
+            valid_dates = False
+        elif not start <= date.fromisoformat(stamp[:10]) <= until:
+            valid_dates = False
+            continue
+        observed.append(row)
         native = row.get("uuid") if isinstance(row, dict) else None
         if not _identifier(native):
             unknown += 1
         elif native not in inventory:
             new_ids.add(native)
-    minimum = max(total or 0, len(inventory) + len(new_ids) + unknown)
-    on_page(observed, window=(start, until), minimum=minimum, reported=total)
+    # Keep only evidence for our dates when the response covers another range.
+    reported = total if matches else None
+    minimum = max(reported or 0, len(inventory) + len(new_ids) + unknown)
+    on_page(observed, window=(start, until), minimum=minimum, reported=reported)
+    if not valid_dates:
+        raise RangeUnavailable
 
 
 def iter_recordings(fetch_page, start, end, *, require_complete=False, on_page=None):
@@ -89,7 +97,7 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False, on_page=N
                 total = page.get("total_records")
                 reported = total if matches and type(total) is int and 0 <= total < 2**63 else None
                 if on_page is not None:
-                    _page_evidence(rows, inventory, start, until, matches, reported, on_page)
+                    _observe_page(rows, inventory, start, until, matches, reported, on_page)
                 if not matches or not isinstance(rows, list):
                     raise RangeUnavailable
                 if token is not None and not isinstance(token, str):
@@ -185,13 +193,31 @@ def _file_minimum(meeting):
     return max(expected, len(seen) + unnamed)
 
 
-def _remember_files(page, include_media, remember, *, window, minimum, reported):
+def blank_id_repairs(entries):
+    """Accept only exact operator-supplied legacy names with whitespace-only IDs."""
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Expected a nonempty list")
+    repairs = {}
+    seen = set()
+    for entry in entries:
+        native, old, new = entry["uuid"], entry["old_name"], entry["id"]
+        if (
+            not _identifier(native)
+            or not _identifier(new)
+            or not re.fullmatch(r"(?:\s+\.(?:m4a|mp4)|subtitles-\s+\.vtt)", old)
+        ):
+            raise ValueError("Invalid Zoom replacement")
+        if (native, new) in repairs or (native, old) in seen:
+            raise ValueError("Ambiguous Zoom replacement")
+        seen.add((native, old))
+        repairs[native, new] = old
+    return repairs
+
+
+def _remember_files(page, include_media, remember, *, window, minimum, reported, repairs=None):
     # Keep identifiable files even when another entry on this page is malformed.
     files, complete, incomplete, resolved = [], [], [], []
-    missing_uuid = False
-    # Without a UUID we can still require the selected file IDs to reappear
-    # within these exact dates. A real meeting UUID cannot contain a NUL.
-    anonymous = f"\0{window[0]}/{window[1]}"
+    anonymous, candidates = [], []
     for row in page:
         meeting = row if isinstance(row, dict) else {}
         native = meeting.get("uuid")
@@ -209,15 +235,20 @@ def _remember_files(page, include_media, remember, *, window, minimum, reported)
                 if name is not None:
                     ident = f["id"]
                     selected.add(ident)
-                    files.append((native, name) if identified else (anonymous, ident))
+                    if identified:
+                        files.append((native, name))
         if not identified:
-            missing_uuid = True
+            anonymous.append((_started(meeting), selected, _file_minimum(meeting)))
         elif valid:
+            candidates.append((_started(meeting), selected, len(recordings)))
             complete.append((native, len(recordings)))
             # Only a successfully verified selection may reconcile conflicting
             # formats, including old filename hashes and the ID-only marker.
             for ident in selected:
-                resolved.append((anonymous, ident))
+                if repairs:
+                    old = repairs.get((native, ident))
+                    if old is not None:
+                        resolved.append((native, old))
                 for alias in (
                     f"{ident}.m4a",
                     f"{ident}.mp4",
@@ -235,8 +266,10 @@ def _remember_files(page, include_media, remember, *, window, minimum, reported)
         window=window,
         minimum=minimum,
         reported=reported,
+        anonymous=anonymous,
+        candidates=candidates,
     )
-    if missing_uuid or incomplete:
+    if anonymous or incomplete:
         raise RangeUnavailable
 
 
@@ -263,7 +296,9 @@ def load(args, client, *, require_complete=False, remember=None):
     extra = set(os.getenv("ZOOM_DOWNLOAD_HOSTS", "").split(",")) - {""}
 
     def discovered(page, **coverage):
-        _remember_files(page, args.media, remember, **coverage)
+        _remember_files(
+            page, args.media, remember, repairs=getattr(args, "repairs", None), **coverage
+        )
 
     for meeting in meetings(
         client,

@@ -1,6 +1,7 @@
 """Date checkpoints for sources that can exhaustively enumerate a bounded window."""
 
 import hashlib
+import json
 import sqlite3
 from contextlib import ExitStack, closing
 from dataclasses import astuple, dataclass, replace
@@ -84,6 +85,21 @@ CREATE TABLE IF NOT EXISTS pending_windows (
 """
 
 
+# A row without a source UUID may still have a timestamp and several file IDs.
+# Keep them together so two unrelated meetings cannot jointly acknowledge it.
+GROUPS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pending_groups (
+    source TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    since TEXT NOT NULL,
+    until TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    expected INTEGER NOT NULL,
+    PRIMARY KEY (source, scope, since, until, evidence)
+)
+"""
+
+
 def _read(db, source, scope):
     row = db.execute(
         "SELECT * FROM collection WHERE source = ? AND scope = ?", (source, scope)
@@ -117,6 +133,13 @@ def _item_keys(item):
         yield _file_hash(native, f["name"])
 
 
+def _group(stamp, identifiers):
+    return (
+        hashlib.sha256(stamp.encode()).hexdigest() if stamp else None,
+        frozenset(hashlib.sha256(value.encode()).hexdigest() for value in identifiers),
+    )
+
+
 class Pending:
     """Durable obligations scoped to one source/account, with no raw provider data."""
 
@@ -131,6 +154,14 @@ class Pending:
                 self.key,
             )
         }
+        self.groups = {}
+        for left, right, evidence, count in db.execute(
+            "SELECT since, until, evidence, expected FROM pending_groups WHERE source=? AND scope=?",
+            self.key,
+        ):
+            stamp, ids = json.loads(evidence)
+            bounds = date.fromisoformat(left), date.fromisoformat(right)
+            self.groups.setdefault(bounds, {})[stamp, frozenset(ids)] = count
         self.expected = dict(
             db.execute(
                 "SELECT meeting_hash, expected FROM pending_file_counts WHERE source=? AND scope=?",
@@ -170,6 +201,8 @@ class Pending:
         window=None,
         minimum=0,
         reported=None,
+        anonymous=(),
+        candidates=(),
     ):
         # Discovery is durable even if the continuation token or a later page
         # fails validation. Only stage removal of a marker until the run finishes.
@@ -182,6 +215,19 @@ class Pending:
                     self.db.execute(
                         "INSERT OR REPLACE INTO pending_windows VALUES (?, ?, ?, ?, ?)",
                         (*self.key, str(start), str(end), expected),
+                    )
+                for stamp, ids, count in anonymous:
+                    when, hashes = _group(stamp, ids)
+                    self.db.execute(
+                        """INSERT INTO pending_groups VALUES (?, ?, ?, ?, ?, ?)
+                           ON CONFLICT DO UPDATE SET expected=max(expected,excluded.expected)""",
+                        (
+                            *self.key,
+                            str(start),
+                            str(end),
+                            json.dumps([when, sorted(hashes)]),
+                            count,
+                        ),
                     )
             self._add(_file_hash(native, name) for native, name in files)
             # Even an apparently complete row may belong to a rejected page.
@@ -197,6 +243,16 @@ class Pending:
                 )
         if window is not None and reported is not None and reported < expected:
             raise RangeUnavailable
+        # A candidate must satisfy the original count and all identified files
+        # on its own. Nothing is removed from SQLite before the final commit.
+        unmatched = self.groups.get(window)
+        if unmatched:
+            for stamp, ids, size in candidates:
+                when, hashes = _group(stamp, ids)
+                for group, count in list(unmatched.items()):
+                    original, required = group
+                    if (not original or when == original) and size >= count and required <= hashes:
+                        del unmatched[group]
         for native, size in complete:
             marker = _file_hash(native, "")
             if size < self.expected.get(marker, 0):
@@ -211,8 +267,9 @@ class Pending:
         # No rejected page, failed download or interrupted run can erase an
         # outstanding list. Legacy markers without saved counts work here too.
         self._forget(self.resolved)
-        if self.remaining():
+        if self.remaining() or any(self.groups.values()):
             raise RangeUnavailable
+        self.db.execute("DELETE FROM pending_groups WHERE source=? AND scope=?", self.key)
         self.db.execute("DELETE FROM pending_file_counts WHERE source=? AND scope=?", self.key)
         self.db.execute("DELETE FROM pending_windows WHERE source=? AND scope=?", self.key)
 
@@ -290,6 +347,7 @@ def collect(
         db.execute(PENDING_SCHEMA)
         db.execute(COUNTS_SCHEMA)
         db.execute(WINDOWS_SCHEMA)
+        db.execute(GROUPS_SCHEMA)
         previous = _read(db, source, scope)
         checked_since = previous.checked_since if previous else None
         checked_until = previous.checked_until if previous else None

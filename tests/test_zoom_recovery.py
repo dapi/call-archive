@@ -428,3 +428,121 @@ def test_window_survives_a_failed_checkpoint_commit(replay):
     assert run(page(a, b)).error is None
     with sqlite3.connect(state) as db:
         assert db.execute("SELECT count(*) FROM pending_windows").fetchone() == (0,)
+
+
+def test_wrong_day_cannot_satisfy_a_previous_total(replay):
+    run, saved, _, _ = replay
+    a, b = meeting("A", "a"), meeting("B", "b")
+    c = dict(meeting("C", "c"), start_time="2026-03-21T00:00:01Z")
+    assert run(page(a, total_records=2, next_page_token="next"), 503).error
+    assert run(page(a, c), page(c), end=21).error == "range_unavailable"
+    assert not saved
+    # The date of an offset timestamp is checked in UTC.
+    b["start_time"] = "2026-03-21T01:00:00+03:00"
+    assert run(page(a, b), page(c), end=21).error is None
+    assert saved == {("A", "a.m4a"), ("B", "b.m4a"), ("C", "c.m4a")}
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_missing_uuid_preserves_file_count(replay, known):
+    run, saved, _, _ = replay
+    broken = meeting("A", "a") if known else meeting("A")
+    broken["recording_count"] = 2
+    del broken["uuid"]
+    assert run(page(broken)).error == "range_unavailable"
+    assert run(page(meeting("A", "a"))).error == "range_unavailable"
+    assert run(page(meeting("A", "a", "b"))).error is None
+    assert saved == {("A", "a.m4a"), ("A", "b.m4a")}
+
+
+def test_anonymous_files_cannot_be_split_between_meetings(replay):
+    run, _, _, _ = replay
+    broken = meeting("A", "a", "b")
+    del broken["uuid"]
+    assert run(page(broken)).error == "range_unavailable"
+    assert run(page(meeting("A", "a", "c"), meeting("B", "b", "d"))).error == "range_unavailable"
+    assert run(page(meeting("A", "a", "b", "c"), meeting("B", "b", "d"))).error is None
+
+
+def test_legacy_blank_repair_needs_explicit_mapping_and_verified_import(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+    import sys
+
+    state = tmp_path / "old.sqlite"
+    args = [
+        "zoom",
+        "--scope",
+        "test",
+        "--apply",
+        "--media",
+        "--checkpoint",
+        str(state),
+        "--since",
+        "2026-03-01",
+        "--available-since",
+        "2026-03-01",
+        "--until",
+        "2026-03-20",
+        "--overlap-days",
+        "20",
+    ]
+    fail = False
+    current = meeting("A", "   ")
+
+    def handle(req):
+        if req.url.host == "api.zoom.us":
+            return httpx.Response(200, json=page(current))
+        if req.url.host == "zoom.us":
+            return httpx.Response(200, content=b"x")
+        assert req.url.host == "archive.example"
+        if req.url.path.endswith("/import_call"):
+            return httpx.Response(200, json={"call_id": "A"})
+        return httpx.Response(
+            503 if fail else 200,
+            json={
+                "artifacts": [
+                    {
+                        "name": "corrected.m4a",
+                        "role": "audio",
+                        "id": "f",
+                        "sha256": hashlib.sha256(b"x").hexdigest(),
+                    }
+                ]
+            },
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(handle), **kw)
+    )
+    monkeypatch.setenv("ZOOM_ACCESS_TOKEN", "synthetic")
+    monkeypatch.setenv("CALL_ARCHIVE_TOKEN", "synthetic")
+    monkeypatch.setenv("CALL_ARCHIVE_URL", "https://archive.example")
+    assert main(args) == 1
+    current = meeting("A", "corrected")
+    old = "   .m4a"
+    with sqlite3.connect(state) as db:
+        db.execute(
+            "INSERT INTO pending_submissions VALUES ('zoom','test',?)", (_file_hash("A", old),)
+        )
+
+    def repair(uuid="A", ident="corrected", name=old):
+        entries = [{"uuid": uuid, "old_name": name, "id": ident}]
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(entries)))
+        return main(args + ["--repair-blank-ids"])
+
+    assert main(args) == 1
+    assert repair(name="real.m4a") == 1
+    assert repair(name="   .mp4") == 1
+    assert repair(uuid="B") == 1
+    assert repair(ident="another") == 1
+    fail = True
+    assert repair() == 1
+    fail = False
+    assert main(args) == 1
+    assert repair() == 0
+    assert main(args) == 0
+    out = capsys.readouterr()
+    assert "corrected" not in out.out + out.err

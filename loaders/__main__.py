@@ -55,6 +55,11 @@ def parse(argv=None):
         sub.add_argument("--offset", type=int)
         if name == "zoom":
             sub.add_argument("--checkpoint", type=Path, help="SQLite для регулярного сбора")
+            sub.add_argument(
+                "--repair-blank-ids",
+                action="store_true",
+                help="Прочитать из stdin подтверждённые замены старых пробельных ID",
+            )
             sub.add_argument("--overlap-days", type=int, help="Дней перекрытия (по умолчанию 14)")
             sub.add_argument(
                 "--available-since",
@@ -90,8 +95,10 @@ def parse(argv=None):
         args.until = args.until or yesterday
         if args.overlap_days < 1 or args.until > yesterday:
             cli.error("Нужны положительное перекрытие и завершённые дни UTC")
-    elif args.source == "zoom" and (args.overlap_days is not None or args.available_since):
-        cli.error("--overlap-days и --available-since требуют --checkpoint")
+    elif args.source == "zoom" and (
+        args.overlap_days is not None or args.available_since or args.repair_blank_ids
+    ):
+        cli.error("--overlap-days, --available-since и --repair-blank-ids требуют --checkpoint")
     if args.limit is None:
         args.limit = 10
     if args.offset is None:
@@ -152,6 +159,8 @@ def main(argv=None):
             httpx.Client(base_url=url, headers=headers, timeout=180, trust_env=False) as api,
         ):
             if args.checkpoint:
+                if args.repair_blank_ids:
+                    args.repairs = zoom.blank_id_repairs(json.load(sys.stdin))
 
                 def inventory(start, end, remember):
                     if start < args.available_since:
