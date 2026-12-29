@@ -112,7 +112,21 @@ def _complete_list(meeting):
     if not isinstance(files, list):
         return False
     count = meeting.get("recording_count", len(files))
-    return type(count) is int and count == len(files)
+    if type(count) is not int or count != len(files):
+        return False
+    # Check the provider ID before filtering or deriving filenames. CC and TB
+    # entries can legitimately omit IDs and still count towards the total.
+    seen = set()
+    for f in files:
+        if not isinstance(f, dict):
+            return False
+        ident = f.get("id")
+        if ident is None:
+            continue
+        if not isinstance(ident, str) or not ident.strip() or ident in seen:
+            return False
+        seen.add(ident)
+    return True
 
 
 def load(args, client, *, require_complete=False, remember=None):
@@ -139,7 +153,7 @@ def load(args, client, *, require_complete=False, remember=None):
 
     def discovered(page):
         # Keep identifiable files even when another entry on this page is malformed.
-        files, complete, incomplete = [], [], []
+        files, complete, incomplete, resolved_files = [], [], [], []
         missing_uuid = False
         for meeting in page:
             native = meeting.get("uuid") if isinstance(meeting, dict) else None
@@ -148,6 +162,7 @@ def load(args, client, *, require_complete=False, remember=None):
                 continue
             valid = _complete_list(meeting)
             recordings = meeting.get("recording_files")
+            selected = {}
             if isinstance(recordings, list):
                 for f in recordings:
                     try:
@@ -156,12 +171,23 @@ def load(args, client, *, require_complete=False, remember=None):
                         valid = False
                         continue
                     if name is not None:
-                        files.append((native, name))
+                        ident = f["id"]
+                        # A repeated ID may have contradictory formats. Keep
+                        # one obligation by source ID instead of inventing two
+                        # archive filenames. A NUL cannot start an archive name.
+                        if ident in selected:
+                            selected[ident] = "\0" + ident
+                        else:
+                            selected[ident] = name
+            files.extend((native, name) for name in selected.values())
             if valid:
-                complete.append(native)
+                complete.append((native, len(recordings)))
+                resolved_files.extend((native, "\0" + ident) for ident in selected)
             else:
-                incomplete.append(native)
-        remember(files, complete=complete, incomplete=incomplete)
+                count = meeting.get("recording_count")
+                expected = count if type(count) is int and 0 <= count < 2**63 else 0
+                incomplete.append((native, expected))
+        remember(files, complete=complete, incomplete=incomplete, resolved_files=resolved_files)
         if missing_uuid or incomplete:
             raise RangeUnavailable
 

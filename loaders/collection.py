@@ -59,6 +59,19 @@ CREATE TABLE IF NOT EXISTS pending_submissions (
 """
 
 
+# Existing checkpoints have three-column pending_submissions rows. Reuse their
+# empty-name meeting marker as the key without needing to rewrite those rows.
+COUNTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pending_file_counts (
+    source TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    meeting_hash BLOB NOT NULL,
+    expected INTEGER NOT NULL,
+    PRIMARY KEY (source, scope, meeting_hash)
+)
+"""
+
+
 def _read(db, source, scope):
     row = db.execute(
         "SELECT * FROM collection WHERE source = ? AND scope = ?", (source, scope)
@@ -99,14 +112,53 @@ class Pending:
         self.db = db
         self.key = (source, scope)
 
-    def remember(self, files, *, complete=(), incomplete=()):
-        # Commit an entire page before the provider can advance or download anything.
+        self.expected = dict(
+            db.execute(
+                "SELECT meeting_hash, expected FROM pending_file_counts WHERE source=? AND scope=?",
+                self.key,
+            )
+        )
+        # Limit deferred acknowledgements to obligations from prior attempts,
+        # independent of how many meetings the current run enumerates.
+        self.outstanding = {
+            row[0]
+            for row in db.execute(
+                "SELECT record_hash FROM pending_submissions WHERE source=? AND scope=?", self.key
+            )
+        }
+        self.resolved = set()
+
+    def remember(self, files, *, complete=(), incomplete=(), resolved_files=()):
+        # Discovery is durable even if the continuation token or a later page
+        # fails validation. Only stage removal of a marker until the run finishes.
         with self.db:
-            # The empty name marks an incomplete file list. Replace this marker
-            # atomically with the known file identities when the list is complete.
-            self._forget(_file_hash(native, "") for native in complete)
             self._add(_file_hash(native, name) for native, name in files)
-            self._add(_file_hash(native, "") for native in incomplete)
+            for native, count in incomplete:
+                marker = _file_hash(native, "")
+                self._add([marker])
+                self.expected[marker] = max(count, self.expected.get(marker, 0))
+                self.db.execute(
+                    "INSERT OR REPLACE INTO pending_file_counts VALUES (?, ?, ?, ?)",
+                    (*self.key, marker, self.expected[marker]),
+                )
+        for native, size in complete:
+            marker = _file_hash(native, "")
+            if size < self.expected.get(marker, 0):
+                raise RangeUnavailable
+            if marker in self.outstanding:
+                self.resolved.add(marker)
+        for native, name in resolved_files:
+            key = _file_hash(native, name)
+            if key in self.outstanding:
+                self.resolved.add(key)
+
+    def finish(self):
+        # No rejected page, failed download or interrupted run can erase an
+        # outstanding list. Legacy markers without saved counts work here too.
+        self._forget(self.resolved)
+        if self.remaining():
+            raise RangeUnavailable
+        self.db.execute("DELETE FROM pending_file_counts WHERE source=? AND scope=?", self.key)
 
     def remember_item(self, item):
         with self.db:
@@ -137,8 +189,11 @@ class Pending:
         )
 
 
-def _save(db, status):
+def _save(db, status, *, verified=None):
     with db:
+        # Clearing list markers and advancing the checkpoint are one commit.
+        if verified is not None:
+            verified.finish()
         db.execute(
             "INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             astuple(status),
@@ -177,6 +232,7 @@ def collect(
         lock.execute("BEGIN IMMEDIATE")
         db.execute(SCHEMA)
         db.execute(PENDING_SCHEMA)
+        db.execute(COUNTS_SCHEMA)
         previous = _read(db, source, scope)
         checked_since = previous.checked_since if previous else None
         checked_until = previous.checked_until if previous else None
@@ -206,7 +262,7 @@ def collect(
         )
         _save(db, attempt)
         pending = Pending(db, source, scope)
-        completed, error, phase = 0, None, "enumeration"
+        completed, phase = 0, "enumeration"
         try:
             with ExitStack() as stack:
                 if enumerate_inventory is not None:
@@ -223,23 +279,22 @@ def collect(
                     pending.verified(item)
                     completed += 1
                     phase = "enumeration"
-            if pending.remaining():
-                raise RangeUnavailable
+            status = replace(
+                attempt,
+                checked_since=str(start),
+                checked_until=str(until),
+                completed=completed,
+                error=None,
+            )
+            _save(db, status, verified=pending)
+            return status
         except RangeUnavailable as exc:
             error = (
                 "range_unavailable" if phase == "enumeration" else f"{phase}:{type(exc).__name__}"
             )
         except Exception as exc:  # noqa: BLE001 - persist only a sanitized error category
             error = f"{phase}:{type(exc).__name__}"
-        else:
-            checked_since, checked_until = str(start), str(until)
 
-        status = replace(
-            attempt,
-            checked_since=checked_since,
-            checked_until=checked_until,
-            completed=completed,
-            error=error,
-        )
+        status = replace(attempt, completed=completed, error=error)
         _save(db, status)
         return status

@@ -142,3 +142,102 @@ def test_lost_inventory_blocks_checkpoint_until_each_file_is_verified(
     for private in ("meeting-A", "file-one", "https://zoom.us/"):
         assert private not in output.out + output.err
         assert private.encode() not in state.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["no_count", "lower_count", "empty", "rejected", "later_page", "duplicate", "mixed_types"],
+)
+def test_incomplete_inventory_needs_a_valid_full_window(case, tmp_path, monkeypatch):
+    state = tmp_path / "inventory.sqlite"
+    full = meeting("same-meeting", "a", "b")
+    partial = meeting("same-meeting", "a")
+    initial = dict(partial, recording_count=2)
+    retry = deepcopy(partial)
+    if case == "no_count":
+        del retry["recording_count"]
+    if case == "empty":
+        initial = dict(meeting("same-meeting"), recording_count=1)
+        retry = meeting("same-meeting")
+        del retry["recording_count"]
+    if case in ("rejected", "later_page"):
+        # A valid-looking file list on a rejected page/window cannot clear an
+        # earlier marker. Use unselected files so no file hashes mask this bug.
+        initial = dict(meeting("same-meeting"), recording_count=1)
+        retry = dict(
+            meeting("same-meeting"), recording_count=1, recording_files=[{"file_type": "CC"}]
+        )
+    if case in ("duplicate", "mixed_types"):
+        initial = meeting("same-meeting", "a", "a")
+        if case == "mixed_types":
+            initial["recording_files"][1]["file_type"] = "MP4"
+    requests = []
+    saved = {}
+
+    def handle(request):
+        if request.url.host == "api.zoom.us":
+            if "next_page_token" in request.url.params:
+                return httpx.Response(503)
+            return httpx.Response(200, json=page)
+        if request.url.host == "zoom.us":
+            requests.append(request.url.path)
+            return httpx.Response(200, content=request.url.path.encode())
+        assert request.url.host == "archive.example"
+        if request.url.path.endswith("/import_call"):
+            for f in json.loads(request.content)["artifacts"]:
+                saved[f["name"]] = {
+                    "name": f["name"],
+                    "role": f["role"],
+                    "id": f["name"],
+                    "sha256": hashlib.sha256(base64.b64decode(f["base64_data"])).hexdigest(),
+                }
+            return httpx.Response(200, json={"call_id": "same-meeting"})
+        assert request.url.path.endswith("/get_call")
+        return httpx.Response(200, json={"artifacts": list(saved.values())})
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(handle), **kw)
+    )
+    monkeypatch.setenv("ZOOM_ACCESS_TOKEN", "synthetic")
+    monkeypatch.setenv("CALL_ARCHIVE_TOKEN", "synthetic")
+    monkeypatch.setenv("CALL_ARCHIVE_URL", "https://archive.example")
+
+    def run(day):
+        return main(
+            [
+                "zoom",
+                "--scope",
+                "demo",
+                "--apply",
+                "--media",
+                "--checkpoint",
+                str(state),
+                "--since",
+                "2026-03-01",
+                "--available-since",
+                "2026-03-01",
+                "--until",
+                f"2026-03-{day:02d}",
+            ]
+        )
+
+    page = {"meetings": [], "total_records": 0}
+    assert run(3) == 0
+    page = {"meetings": [initial], "total_records": 1}
+    assert run(20) == 1
+    assert not requests
+    page = {"meetings": [retry], "total_records": 1}
+    if case == "rejected":
+        page["total_records"] = 0
+    if case == "later_page":
+        page.update(next_page_token="more", total_records=2)
+    assert run(21) == 1
+    page = {"meetings": [], "total_records": 0}
+    assert run(22) == 1
+    status = read_status(state, source="zoom", scope="demo")
+    assert status.error == "range_unavailable" and status.checked_until == "2026-03-03"
+    page = {"meetings": [full], "total_records": 1}
+    assert run(23) == 0
+    assert set(saved) == {"a.m4a", "b.m4a"}
+    assert read_status(state, source="zoom", scope="demo").checked_until == "2026-03-23"

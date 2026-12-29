@@ -335,3 +335,46 @@ def test_previous_meeting_only_hash_stays_pending_until_verified(tmp_path):
     assert run(4).error == "range_unavailable"
     inventory.rows.append((4, "unverified"))
     assert run(5).checked_until == str(day(5))
+
+
+def test_expected_file_count_is_scoped_and_cleared_with_checkpoint(tmp_path):
+    state = tmp_path / "files.sqlite"
+
+    def run(count, *, complete=False, scope="one"):
+        def inventory(start, end, remember):
+            if count is not None:
+                if complete:
+                    remember([], complete=[("meeting", count)])
+                else:
+                    remember([], incomplete=[("meeting", count)])
+            return []
+
+        return collect(
+            state,
+            source="zoom",
+            scope=scope,
+            since=day(1),
+            until=day(2),
+            overlap_days=1,
+            enumerate_inventory=inventory,
+            submit_record=lambda _: None,
+        )
+
+    # Each attempt reopens SQLite. A later contradiction cannot lower the floor.
+    for count in (2, 4, 1):
+        assert run(count).error == "range_unavailable"
+    assert run(1, complete=True, scope="other").error is None
+    assert run(3, complete=True).error == "range_unavailable"
+    # Fail the final status write after marker deletion. Both must roll back.
+    with sqlite3.connect(state) as db:
+        db.execute("""CREATE TRIGGER reject_success BEFORE INSERT ON collection
+            WHEN NEW.error IS NULL BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END""")
+    assert run(4, complete=True).error == "enumeration:IntegrityError"
+    with sqlite3.connect(state) as db:
+        db.execute("DROP TRIGGER reject_success")
+    assert run(None).error == "range_unavailable"
+    assert run(3, complete=True).error == "range_unavailable"
+    assert run(4, complete=True).checked_until == str(day(2))
+    assert run(1, complete=True).error is None
+    with sqlite3.connect(state) as db:
+        assert db.execute("SELECT count(*) FROM pending_file_counts").fetchone() == (0,)
