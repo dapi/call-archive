@@ -16,17 +16,17 @@ from archive.request_limits import BodyTooLarge, RequestLimits
 
 
 def test_request_limits_without_buffering():
-    async def exercise(parts, length=None):
+    async def exercise(parts, length=None, busy=False):
         reads, replies = [], []
         headers = [] if length is None else [(b"content-length", str(length).encode())]
+        slots = asyncio.Semaphore(0 if busy else 1)
         scope = {
             "type": "http",
             "method": "POST",
-            "path": "/v1/import_call/",
+            "path": "/archive/v1/import_call/",
+            "root_path": "/archive",
             "headers": headers,
-            "app": SimpleNamespace(
-                state=SimpleNamespace(max_request_bytes=8, import_slots=asyncio.Semaphore(1))
-            ),
+            "app": SimpleNamespace(state=SimpleNamespace(max_request_bytes=8, import_slots=slots)),
         }
 
         async def receive():
@@ -52,7 +52,7 @@ def test_request_limits_without_buffering():
             await send({"type": "http.response.start", "status": status, "headers": []})
 
         await RequestLimits(downstream)(scope, receive, send)
-        assert not scope["app"].state.import_slots.locked()
+        assert slots.locked() == busy
         return replies, reads
 
     for length, reads_expected in [(9, []), (None, [0, 1]), (1, [0, 1])]:
@@ -61,6 +61,10 @@ def test_request_limits_without_buffering():
         assert b"request_too_large" in replies[1]["body"]
         assert reads == reads_expected
     assert asyncio.run(exercise([b"12345678"], 8))[0][0]["status"] == 200
+    replies, reads = asyncio.run(exercise([], busy=True))
+    assert replies[0]["status"] == 429
+    assert (b"retry-after", b"1") in replies[0]["headers"]
+    assert not reads
 
 
 def test_chunked_rejection_is_413_in_fastapi():

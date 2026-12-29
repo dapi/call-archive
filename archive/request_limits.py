@@ -12,8 +12,14 @@ class RequestLimits:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        path = scope.get("path", "").rstrip("/")
-        if scope["type"] != "http" or scope["method"] != "POST" or not path.startswith("/v1/"):
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"].rstrip("/")
+        root = scope.get("root_path", "").rstrip("/")
+        if root and path.startswith(root + "/"):
+            path = path[len(root) :]
+        if not path.startswith("/v1/"):
             await self.app(scope, receive, send)
             return
         state = scope["app"].state
