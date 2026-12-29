@@ -464,8 +464,9 @@ def test_anonymous_files_cannot_be_split_between_meetings(replay):
     assert run(page(meeting("A", "a", "b", "c"), meeting("B", "b", "d"))).error is None
 
 
+@pytest.mark.parametrize("legacy_key", ["   .m4a", "\0   "])
 def test_legacy_blank_repair_needs_explicit_mapping_and_verified_import(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, legacy_key
 ):
     import io
     import sys
@@ -525,7 +526,8 @@ def test_legacy_blank_repair_needs_explicit_mapping_and_verified_import(
     old = "   .m4a"
     with sqlite3.connect(state) as db:
         db.execute(
-            "INSERT INTO pending_submissions VALUES ('zoom','test',?)", (_file_hash("A", old),)
+            "INSERT INTO pending_submissions VALUES ('zoom','test',?)",
+            (_file_hash("A", legacy_key),),
         )
 
     def repair(uuid="A", ident="corrected", name=old):
@@ -535,7 +537,9 @@ def test_legacy_blank_repair_needs_explicit_mapping_and_verified_import(
 
     assert main(args) == 1
     assert repair(name="real.m4a") == 1
-    assert repair(name="   .mp4") == 1
+    assert repair(name="  .m4a") == 1
+    if legacy_key == old:
+        assert repair(name="   .mp4") == 1
     assert repair(uuid="B") == 1
     assert repair(ident="another") == 1
     fail = True
@@ -621,3 +625,44 @@ def test_previous_single_group_checkpoint_keeps_minimum(replay):
         )
     assert run(page(meeting("A", "a"))).error == "range_unavailable"
     assert run(page(meeting("A", "a", "b"))).error is None
+
+
+def test_legacy_groups_in_one_window_need_distinct_matches(replay):
+    run, _, _, state = replay
+    with sqlite3.connect(state) as db:
+        db.execute("INSERT INTO pending_windows VALUES ('zoom','demo','2026-03-02','2026-03-20',2)")
+        for ident in (b"a", b"b"):
+            evidence = json.dumps([None, [hashlib.sha256(ident).hexdigest()]])
+            db.execute(
+                "INSERT INTO pending_groups VALUES ('zoom','demo','2026-03-02','2026-03-20',?,1)",
+                (evidence,),
+            )
+    combined, unrelated = meeting("X", "a", "b"), meeting("Z", "c")
+    assert run(page(combined, unrelated)).error == "range_unavailable"
+    assert run(page(combined, unrelated, meeting("Y", "b"))).error is None
+
+
+def test_duplicate_uuid_cannot_fill_a_second_window(replay):
+    run, _, _, state = replay
+    a, b = meeting("A", "a"), meeting("B", "b")
+    c = dict(meeting("C", "c"), start_time="2026-03-21T12:00:00Z")
+    d = dict(meeting("D", "d"), start_time=c["start_time"])
+    assert run(page(a, total_records=2, next_page_token="n"), 503).error
+    assert run(page(a, b), page(c, total_records=2, next_page_token="n"), 503, end=21).error
+    duplicate = dict(a, start_time=c["start_time"])
+    assert run(page(a, b), page(c, duplicate), end=21).error == "range_unavailable"
+    assert read_status(state, source="zoom", scope="demo").checked_until == "2026-03-03"
+    assert run(page(a, b), page(c, d), end=21).error is None
+
+
+def test_misplaced_uuid_cannot_change_day_on_retry(replay):
+    run, _, _, _ = replay
+    a, b = meeting("A", "a"), meeting("B", "b")
+    c = dict(meeting("C", "c"), start_time="2026-03-21T12:00:00Z")
+    assert run(page(a, total_records=2, next_page_token="n"), 503).error
+    assert run(page(a, c), end=21).error == "range_unavailable"
+    assert (
+        run(page(a, dict(c, start_time=a["start_time"])), page(), end=21).error
+        == "range_unavailable"
+    )
+    assert run(page(a, b), page(c), end=21).error is None

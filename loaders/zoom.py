@@ -219,7 +219,9 @@ def blank_id_repairs(entries):
         if (native, new) in repairs or (native, old) in seen:
             raise ValueError("Ambiguous Zoom replacement")
         seen.add((native, old))
-        repairs[native, new] = old
+        # A duplicate ID was stored as a type-independent NUL marker.
+        blank = old.removeprefix("subtitles-").rsplit(".", 1)[0]
+        repairs[native, new] = (old, "\0" + blank)
     return repairs
 
 
@@ -228,7 +230,7 @@ def _remember_files(
 ):
     # Keep identifiable files even when another entry on this page is malformed.
     files, complete, incomplete, resolved = [], [], [], []
-    anonymous, candidates = [], []
+    anonymous, candidates, days = [], [], []
     for row in page:
         meeting = row if isinstance(row, dict) else {}
         native = meeting.get("uuid")
@@ -248,10 +250,13 @@ def _remember_files(
                     selected.add(ident)
                     if identified:
                         files.append((native, name))
+        stamp = _started(meeting)
+        if identified and stamp:
+            days.append((native, stamp[:10]))
         if not identified:
-            anonymous.append((_started(meeting), selected, _file_minimum(meeting)))
+            anonymous.append((stamp, selected, _file_minimum(meeting)))
         elif valid:
-            candidates.append((native, _started(meeting), selected, len(recordings)))
+            candidates.append((native, stamp, selected, len(recordings)))
             complete.append((native, len(recordings)))
             # Only a successfully verified selection may reconcile conflicting
             # formats, including old filename hashes and the ID-only marker.
@@ -259,8 +264,7 @@ def _remember_files(
                 # Legacy checkpoints keyed unidentified files by exact dates.
                 resolved.append((f"\0{window[0]}/{window[1]}", ident))
                 if repairs:
-                    old = repairs.get((native, ident))
-                    if old is not None:
+                    for old in repairs.get((native, ident), ()):
                         resolved.append((native, old))
                 for alias in (
                     f"{ident}.m4a",
@@ -280,6 +284,7 @@ def _remember_files(
         minimum=minimum,
         reported=reported,
         anonymous=anonymous,
+        days=days,
         peers=set(previous).union(native for native, _ in complete + incomplete)
         if anonymous
         else (),

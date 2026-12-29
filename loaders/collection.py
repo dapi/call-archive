@@ -85,6 +85,17 @@ CREATE TABLE IF NOT EXISTS pending_windows (
 """
 
 
+DAYS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pending_days (
+    source TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    meeting_hash BLOB NOT NULL,
+    day_hash BLOB NOT NULL,
+    PRIMARY KEY (source, scope, meeting_hash)
+)
+"""
+
+
 # A row without a source UUID may still have a timestamp and several file IDs.
 # Keep them together so two unrelated meetings cannot jointly acknowledge it.
 GROUPS_SCHEMA = """
@@ -186,17 +197,33 @@ class Pending:
                 self.key,
             )
         }
+        self.days = dict(
+            db.execute(
+                "SELECT meeting_hash, day_hash FROM pending_days WHERE source=? AND scope=?",
+                self.key,
+            )
+        )
         self.groups = []
         self.candidates = []
+        legacy = {}
         for left, right, evidence, count in db.execute(
             "SELECT since, until, evidence, expected FROM pending_groups WHERE source=? AND scope=?",
             self.key,
         ):
             snapshot = json.loads(evidence)
-            if isinstance(snapshot, list):  # Older checkpoints stored a single group.
-                snapshot = {"rows": [[*snapshot, count]], "known": []}
             bounds = date.fromisoformat(left), date.fromisoformat(right)
-            self.groups.append((bounds, snapshot))
+            if isinstance(snapshot, list):
+                # Older groups lack page boundaries. Treat distinct rows in
+                # a multi-meeting window as peers to avoid double counting.
+                legacy.setdefault(bounds, []).append([*snapshot, count])
+            else:
+                self.groups.append((bounds, snapshot))
+        for bounds, rows in legacy.items():
+            if self.windows.get(bounds) == 1:
+                # A single promised row may have changed across attempts.
+                self.groups.extend((bounds, {"rows": [row], "known": []}) for row in rows)
+            else:
+                self.groups.append((bounds, {"rows": rows, "known": []}))
         self.expected = dict(
             db.execute(
                 "SELECT meeting_hash, expected FROM pending_file_counts WHERE source=? AND scope=?",
@@ -239,11 +266,26 @@ class Pending:
         reported=None,
         anonymous=(),
         peers=(),
+        days=(),
         candidates=(),
     ):
         # Discovery is durable even if the continuation token or a later page
         # fails validation. Only stage removal of a marker until the run finishes.
+        changed_day = False
         with self.db:
+            # A UUID belongs to one UTC day across all pages and retries.
+            # Preserve the first observation and any other files on a bad page.
+            for native, day in days:
+                marker = _file_hash(native, "")
+                observed = _file_hash(native, day)
+                if marker not in self.days:
+                    self.days[marker] = observed
+                    self.db.execute(
+                        "INSERT INTO pending_days VALUES (?, ?, ?, ?)",
+                        (*self.key, marker, observed),
+                    )
+                elif self.days[marker] != observed:
+                    changed_day = True
             if window is not None:
                 start, end = window
                 expected = max(minimum, self.windows.get(window, 0))
@@ -276,7 +318,7 @@ class Pending:
                     "INSERT OR REPLACE INTO pending_file_counts VALUES (?, ?, ?, ?)",
                     (*self.key, marker, self.expected[marker]),
                 )
-        if window is not None and reported is not None and reported < expected:
+        if changed_day or (window is not None and reported is not None and reported < expected):
             raise RangeUnavailable
         if self.groups:
             for native, stamp, ids, size in candidates:
@@ -307,6 +349,7 @@ class Pending:
             _covered(window, snapshot, self.candidates) for window, snapshot in self.groups
         ):
             raise RangeUnavailable
+        self.db.execute("DELETE FROM pending_days WHERE source=? AND scope=?", self.key)
         self.db.execute("DELETE FROM pending_groups WHERE source=? AND scope=?", self.key)
         self.db.execute("DELETE FROM pending_file_counts WHERE source=? AND scope=?", self.key)
         self.db.execute("DELETE FROM pending_windows WHERE source=? AND scope=?", self.key)
@@ -385,6 +428,7 @@ def collect(
         db.execute(PENDING_SCHEMA)
         db.execute(COUNTS_SCHEMA)
         db.execute(WINDOWS_SCHEMA)
+        db.execute(DAYS_SCHEMA)
         db.execute(GROUPS_SCHEMA)
         previous = _read(db, source, scope)
         checked_since = previous.checked_since if previous else None
