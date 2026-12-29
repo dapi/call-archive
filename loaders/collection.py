@@ -72,6 +72,18 @@ CREATE TABLE IF NOT EXISTS pending_file_counts (
 """
 
 
+WINDOWS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pending_windows (
+    source TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    since TEXT NOT NULL,
+    until TEXT NOT NULL,
+    expected INTEGER NOT NULL,
+    PRIMARY KEY (source, scope, since, until)
+)
+"""
+
+
 def _read(db, source, scope):
     row = db.execute(
         "SELECT * FROM collection WHERE source = ? AND scope = ?", (source, scope)
@@ -112,14 +124,20 @@ class Pending:
         self.db = db
         self.key = (source, scope)
 
+        self.windows = {
+            (date.fromisoformat(start), date.fromisoformat(end)): count
+            for start, end, count in db.execute(
+                "SELECT since, until, expected FROM pending_windows WHERE source=? AND scope=?",
+                self.key,
+            )
+        }
         self.expected = dict(
             db.execute(
                 "SELECT meeting_hash, expected FROM pending_file_counts WHERE source=? AND scope=?",
                 self.key,
             )
         )
-        # Limit deferred acknowledgements to obligations from prior attempts,
-        # independent of how many meetings the current run enumerates.
+        # Older versions stored names derived from a possibly conflicting type.
         self.outstanding = {
             row[0]
             for row in db.execute(
@@ -128,11 +146,47 @@ class Pending:
         }
         self.resolved = set()
 
-    def remember(self, files, *, complete=(), incomplete=(), resolved_files=()):
+    def replay(self, enumerate_inventory, start, end):
+        # Recheck the exact bounds that produced a total. A new meeting on
+        # another day must not make up for a missing row on a failed page.
+        for left, right in sorted(self.windows):
+            if not start <= left <= right <= end:
+                raise RangeUnavailable
+            if start < left:
+                yield from enumerate_inventory(start, left - timedelta(days=1), self.remember)
+            yield from enumerate_inventory(left, right, self.remember)
+            if right == end:
+                return
+            start = right + timedelta(days=1)
+        yield from enumerate_inventory(start, end, self.remember)
+
+    def remember(
+        self,
+        files,
+        *,
+        complete=(),
+        incomplete=(),
+        resolved_files=(),
+        window=None,
+        minimum=0,
+        reported=None,
+    ):
         # Discovery is durable even if the continuation token or a later page
         # fails validation. Only stage removal of a marker until the run finishes.
         with self.db:
+            if window is not None:
+                start, end = window
+                expected = max(minimum, self.windows.get(window, 0))
+                if expected:
+                    self.windows[window] = expected
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO pending_windows VALUES (?, ?, ?, ?, ?)",
+                        (*self.key, str(start), str(end), expected),
+                    )
             self._add(_file_hash(native, name) for native, name in files)
+            # Even an apparently complete row may belong to a rejected page.
+            # Keep its identity until the entire scan commits successfully.
+            self._add(_file_hash(native, "") for native, _ in complete)
             for native, count in incomplete:
                 marker = _file_hash(native, "")
                 self._add([marker])
@@ -141,12 +195,13 @@ class Pending:
                     "INSERT OR REPLACE INTO pending_file_counts VALUES (?, ?, ?, ?)",
                     (*self.key, marker, self.expected[marker]),
                 )
+        if window is not None and reported is not None and reported < expected:
+            raise RangeUnavailable
         for native, size in complete:
             marker = _file_hash(native, "")
             if size < self.expected.get(marker, 0):
                 raise RangeUnavailable
-            if marker in self.outstanding:
-                self.resolved.add(marker)
+            self.resolved.add(marker)
         for native, name in resolved_files:
             key = _file_hash(native, name)
             if key in self.outstanding:
@@ -159,6 +214,7 @@ class Pending:
         if self.remaining():
             raise RangeUnavailable
         self.db.execute("DELETE FROM pending_file_counts WHERE source=? AND scope=?", self.key)
+        self.db.execute("DELETE FROM pending_windows WHERE source=? AND scope=?", self.key)
 
     def remember_item(self, item):
         with self.db:
@@ -233,6 +289,7 @@ def collect(
         db.execute(SCHEMA)
         db.execute(PENDING_SCHEMA)
         db.execute(COUNTS_SCHEMA)
+        db.execute(WINDOWS_SCHEMA)
         previous = _read(db, source, scope)
         checked_since = previous.checked_since if previous else None
         checked_until = previous.checked_until if previous else None
@@ -266,7 +323,7 @@ def collect(
         try:
             with ExitStack() as stack:
                 if enumerate_inventory is not None:
-                    records = iter(enumerate_inventory(start, until, pending.remember))
+                    records = pending.replay(enumerate_inventory, start, until)
                 else:
                     records = iter(enumerate_records(start, until))
                 if hasattr(records, "close"):

@@ -3,13 +3,16 @@
 import base64
 import hashlib
 import json
+import sqlite3
 from copy import deepcopy
+from datetime import date
 
 import httpx
 import pytest
 
-from loaders.__main__ import main
-from loaders.collection import read_status
+from loaders import zoom
+from loaders.__main__ import main, parse
+from loaders.collection import _file_hash, collect, read_status
 
 
 def meeting(uuid, *ids):
@@ -44,6 +47,8 @@ def test_lost_inventory_blocks_checkpoint_until_each_file_is_verified(
 
     def handle(request):
         if request.url.host == "api.zoom.us":
+            if request.url.params["from"] > "2026-03-05":
+                return httpx.Response(200, json={"total_records": 0, "meetings": []})
             if day == 21 and fault == "page":
                 if "next_page_token" in request.url.params:
                     return httpx.Response(503)
@@ -176,6 +181,8 @@ def test_incomplete_inventory_needs_a_valid_full_window(case, tmp_path, monkeypa
 
     def handle(request):
         if request.url.host == "api.zoom.us":
+            if request.url.params["from"] > "2026-03-05":
+                return httpx.Response(200, json={"total_records": 0, "meetings": []})
             if "next_page_token" in request.url.params:
                 return httpx.Response(503)
             return httpx.Response(200, json=page)
@@ -238,6 +245,186 @@ def test_incomplete_inventory_needs_a_valid_full_window(case, tmp_path, monkeypa
     status = read_status(state, source="zoom", scope="demo")
     assert status.error == "range_unavailable" and status.checked_until == "2026-03-03"
     page = {"meetings": [full], "total_records": 1}
+    if case == "later_page":
+        # The failed scan promised two meetings, not just two files in one.
+        assert run(23) == 1
+        page = {"meetings": [full, meeting("recovered-peer")], "total_records": 2}
     assert run(23) == 0
     assert set(saved) == {"a.m4a", "b.m4a"}
     assert read_status(state, source="zoom", scope="demo").checked_until == "2026-03-23"
+
+
+@pytest.fixture
+def replay(tmp_path, monkeypatch):
+    """Reopen the checkpoint for each attempt, with a synthetic provider and archive."""
+    state = tmp_path / "replay.sqlite"
+    monkeypatch.setenv("ZOOM_ACCESS_TOKEN", "synthetic")
+    args = parse(["zoom", "--scope", "demo", "--media"])
+    saved = set()
+    requests = []
+
+    def run(*pages, end=20, overlap=2, fail=False, scope="demo"):
+        responses = iter(pages)
+
+        def handle(request):
+            if request.url.host == "api.zoom.us":
+                requests.append((request.url.params["from"], request.url.params["to"]))
+                page = next(responses)
+                if isinstance(page, int):
+                    return httpx.Response(page)
+                return httpx.Response(200, json=page)
+            assert request.url.host == "zoom.us"
+            return httpx.Response(200, content=request.url.path.encode())
+
+        def inventory(start, until, remember):
+            args.since, args.until = start, until
+            with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+                yield from zoom.load(args, client, require_complete=True, remember=remember)
+
+        def submit(item):
+            if fail:
+                raise ConnectionError
+            saved.update((item["native_id"], f["name"]) for f in item["artifacts"])
+
+        return collect(
+            state,
+            source="zoom",
+            scope=scope,
+            since=date(2026, 3, 1),
+            until=date(2026, 3, end),
+            overlap_days=overlap,
+            enumerate_inventory=inventory,
+            submit_record=submit,
+        )
+
+    assert run(page(), end=3).checked_until == "2026-03-03"
+    requests.clear()
+    return run, saved, requests, state
+
+
+def page(*rows, **extra):
+    return {"total_records": len(rows), "meetings": list(rows), **extra}
+
+
+def test_retain_meeting_total_after_interrupted_pagination(replay):
+    run, saved, requests, state = replay
+    a, b = meeting("A", "a"), meeting("B", "b")
+    assert run(page(a, total_records=2, next_page_token="next"), 503).error
+    assert run(page(a)).error == "range_unavailable"
+    assert run(page(), scope="other").error is None
+    # A later day cannot make up for a missing meeting in the original window.
+    requests.clear()
+    assert run(page(a), page(b), end=21).error == "range_unavailable"
+    assert requests[0] == ("2026-03-02", "2026-03-20")
+    assert read_status(state, source="zoom", scope="demo").checked_until == "2026-03-03"
+    requests.clear()
+    assert run(page(), page(a, b), page(), end=21, overlap=3).error is None
+    assert requests == [
+        ("2026-03-01", "2026-03-01"),
+        ("2026-03-02", "2026-03-20"),
+        ("2026-03-21", "2026-03-21"),
+    ]
+    assert saved == {("A", "a.m4a"), ("B", "b.m4a")}
+    assert run(page(), end=22).error is None
+
+
+@pytest.mark.parametrize("bad", [{}, {"id": "b"}, {"file_type": " "}, {"file_type": "M4A"}])
+def test_placeholders_do_not_count_as_recovered_files(replay, bad):
+    run, saved, _, _ = replay
+    first = dict(meeting("A", "a"), recording_count=2)
+    assert run(page(first)).error == "range_unavailable"
+    first["recording_files"].append(bad)
+    assert run(page(first)).error == "range_unavailable"
+    assert not saved
+    assert run(page(meeting("A", "a", "b"))).error is None
+    assert saved == {("A", "a.m4a"), ("A", "b.m4a")}
+
+
+def test_whitespace_id_does_not_leave_an_impossible_filename(replay):
+    run, saved, _, _ = replay
+    assert run(page(meeting("A", "   "))).error == "range_unavailable"
+    assert run(page()).error == "range_unavailable"
+    assert run(page(meeting("A", "a"))).error is None
+    assert saved == {("A", "a.m4a")}
+
+
+@pytest.mark.parametrize("case", ["mixed", "pages", "legacy"])
+def test_repair_conflicting_formats_by_verified_id(replay, case):
+    run, saved, _, state = replay
+    fixed = meeting("A", "a", "b")
+    fixed["recording_files"][0]["file_type"] = "MP4"
+    if case == "legacy":
+        # adada1d could persist both names before the next page failed.
+        with sqlite3.connect(state) as db:
+            db.executemany(
+                "INSERT INTO pending_submissions VALUES ('zoom','demo',?)",
+                [(_file_hash("A", name),) for name in ("a.mp4", "a.m4a")],
+            )
+    elif case == "mixed":
+        conflict = meeting("A", "a", "a")
+        conflict["recording_files"][1]["file_type"] = "CHAT"
+        assert run(page(conflict)).error == "range_unavailable"
+    else:
+        other = meeting("A", "a")
+        other["recording_files"][0]["file_type"] = "MP4"
+        assert run(page(meeting("A", "a"), next_page_token="next"), page(other)).error
+    assert run(page(meeting("A", "b", "c"))).error == "range_unavailable"
+    assert run(page(fixed), fail=True).error == "submission:ConnectionError"
+    assert run(page()).error == "range_unavailable"
+    assert run(page(fixed)).error is None
+    assert ("A", "a.mp4") in saved
+
+
+@pytest.mark.parametrize("case", ["bounds", "no_files", "no_uuid", "no_uuid_with_peer", "replaced"])
+def test_rejected_page_keeps_evidence_until_a_valid_replay(replay, case):
+    run, saved, _, _ = replay
+    a, b = meeting("A", "a"), meeting("B", "b")
+    if case in ("bounds", "no_files"):
+        if case == "no_files":
+            a = meeting("A")
+        rejected = page(a, **{"from": "2026-03-01"})
+        retry = page(b)
+    else:
+        missing = {k: v for k, v in a.items() if k != "uuid"}
+        rejected = page(missing, b) if case == "no_uuid_with_peer" else page(missing)
+        retry = page(b) if case in ("no_uuid_with_peer", "replaced") else page()
+    assert run(rejected).error == "range_unavailable"
+    assert run(retry).error == "range_unavailable"
+    assert run(page(a, b)).error is None
+    assert ("B", "b.m4a") in saved
+
+
+def test_ignore_out_of_window_evidence_from_misrouted_page(replay):
+    run, saved, _, _ = replay
+    other = dict(meeting("outside", "a"), start_time="2026-02-28T12:00:00Z")
+    assert run(page(other, **{"from": "2026-02-27"})).error == "range_unavailable"
+    assert run(page()).error is None
+    assert not saved
+
+
+def test_incomplete_row_without_count_cannot_be_replaced_by_empty_list(replay):
+    run, saved, _, _ = replay
+    broken = meeting("A")
+    del broken["recording_count"]
+    broken["recording_files"] = [{}]
+    assert run(page(broken)).error == "range_unavailable"
+    assert run(page(meeting("A"))).error == "range_unavailable"
+    assert run(page(meeting("A", "a"))).error is None
+    assert saved == {("A", "a.m4a")}
+
+
+def test_window_survives_a_failed_checkpoint_commit(replay):
+    run, _, _, state = replay
+    a, b = meeting("A", "a"), meeting("B", "b")
+    assert run(page(a, total_records=2, next_page_token="more"), 503).error
+    with sqlite3.connect(state) as db:
+        db.execute("""CREATE TRIGGER fail_success BEFORE INSERT ON collection
+            WHEN NEW.error IS NULL BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END""")
+    assert run(page(a, b)).error == "enumeration:IntegrityError"
+    with sqlite3.connect(state) as db:
+        db.execute("DROP TRIGGER fail_success")
+        assert db.execute("SELECT expected FROM pending_windows").fetchall() == [(2,)]
+    assert run(page(a)).error == "range_unavailable"
+    assert run(page(a, b)).error is None
+    with sqlite3.connect(state) as db:
+        assert db.execute("SELECT count(*) FROM pending_windows").fetchone() == (0,)

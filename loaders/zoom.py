@@ -1,6 +1,6 @@
 import os
 import re
-from datetime import timedelta
+from datetime import date, timedelta
 
 from .collection import RangeUnavailable
 from .common import download, media, record, text_file
@@ -38,6 +38,37 @@ def meetings(client, start, end, headers, *, require_complete=False, on_page=Non
     return iter_recordings(fetch, start, end, require_complete=require_complete, on_page=on_page)
 
 
+def _identifier(value):
+    return isinstance(value, str) and bool(value) and value == value.strip() and "\0" not in value
+
+
+def _in_range(row, start, end):
+    # A response for a different interval cannot establish a total for ours.
+    # Preserve evidence from meetings dated inside the requested window.
+    try:
+        day = date.fromisoformat(row["start_time"][:10])
+    except (KeyError, TypeError, ValueError):
+        return True
+    return start <= day <= end
+
+
+def _page_evidence(rows, inventory, start, until, matches, total, on_page):
+    # Persist evidence even if the envelope, page token or a later row fails.
+    observed = rows if isinstance(rows, list) else []
+    if not matches:
+        observed = [r for r in observed if _in_range(r, start, until)]
+    new_ids = set()
+    unknown = 0
+    for row in observed:
+        native = row.get("uuid") if isinstance(row, dict) else None
+        if not _identifier(native):
+            unknown += 1
+        elif native not in inventory:
+            new_ids.add(native)
+    minimum = max(total or 0, len(inventory) + len(new_ids) + unknown)
+    on_page(observed, window=(start, until), minimum=minimum, reported=total)
+
+
 def iter_recordings(fetch_page, start, end, *, require_complete=False, on_page=None):
     while start <= end:
         until = min(end, start + timedelta(days=27))
@@ -49,29 +80,29 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False, on_page=N
         expected = None
         while True:
             page = fetch_page(dict(params))
-            if not isinstance(page.get("meetings"), list):
-                raise TypeError("Invalid Zoom inventory")
+            rows = page.get("meetings")
             token = page.get("next_page_token")
             if require_complete:
-                if page.get("from", str(start)) != str(start) or page.get("to", str(until)) != str(
-                    until
-                ):
-                    raise RangeUnavailable
-                # Even a broken continuation token must not discard known files.
+                matches = page.get("from", str(start)) == str(start) and page.get(
+                    "to", str(until)
+                ) == str(until)
+                total = page.get("total_records")
+                reported = total if matches and type(total) is int and 0 <= total < 2**63 else None
                 if on_page is not None:
-                    on_page(page["meetings"])
+                    _page_evidence(rows, inventory, start, until, matches, reported, on_page)
+                if not matches or not isinstance(rows, list):
+                    raise RangeUnavailable
                 if token is not None and not isinstance(token, str):
                     raise TypeError("Invalid Zoom page token")
                 if token and token in seen:
                     raise RangeUnavailable
                 if "total_records" in page:
-                    total = page["total_records"]
-                    if type(total) is not int or total < 0 or expected not in (None, total):
+                    if reported is None or expected not in (None, total):
                         raise RangeUnavailable
                     expected = total
-                for meeting in page["meetings"]:
-                    identity = meeting["uuid"]
-                    if not isinstance(identity, str) or not identity or identity in inventory:
+                for meeting in rows:
+                    identity = meeting.get("uuid") if isinstance(meeting, dict) else None
+                    if not _identifier(identity) or identity in inventory:
                         raise RangeUnavailable
                     inventory[identity] = meeting
                 if expected is not None and len(inventory) > expected:
@@ -79,7 +110,9 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False, on_page=N
                 if not token and (expected is None or len(inventory) != expected):
                     raise RangeUnavailable
             else:
-                yield from page["meetings"]
+                if not isinstance(rows, list):
+                    raise TypeError("Invalid Zoom inventory")
+                yield from rows
             if not token:
                 break
             if token in seen:
@@ -102,7 +135,7 @@ def _selected_name(f, include_media):
     if not (speech or include_media and kind.lower() in ("m4a", "mp4")):
         return None
     ident = f.get("id")
-    if not isinstance(ident, str) or not ident:
+    if not _identifier(ident):
         raise RangeUnavailable
     return f"subtitles-{ident}.vtt" if speech else f"{ident}.{kind.lower()}"
 
@@ -120,13 +153,91 @@ def _complete_list(meeting):
     for f in files:
         if not isinstance(f, dict):
             return False
+        kind = f.get("file_type")
+        speech = f.get("recording_type") == "audio_transcript"
+        if not speech and not _identifier(kind):
+            return False
         ident = f.get("id")
-        if ident is None:
+        if ident is None and not speech and kind.upper() in ("CC", "TB"):
             continue
-        if not isinstance(ident, str) or not ident.strip() or ident in seen:
+        if not _identifier(ident) or ident in seen:
             return False
         seen.add(ident)
     return True
+
+
+def _file_minimum(meeting):
+    count = meeting.get("recording_count")
+    expected = count if type(count) is int and 0 <= count < 2**63 else 0
+    # Count duplicate IDs once. Empty placeholders still require a real entry
+    # on replay even if no count was supplied.
+    files = meeting.get("recording_files")
+    if not isinstance(files, list):
+        return expected
+    seen = set()
+    unnamed = 0
+    for f in files:
+        ident = f.get("id") if isinstance(f, dict) else None
+        if _identifier(ident):
+            seen.add(ident)
+        else:
+            unnamed += 1
+    return max(expected, len(seen) + unnamed)
+
+
+def _remember_files(page, include_media, remember, *, window, minimum, reported):
+    # Keep identifiable files even when another entry on this page is malformed.
+    files, complete, incomplete, resolved = [], [], [], []
+    missing_uuid = False
+    # Without a UUID we can still require the selected file IDs to reappear
+    # within these exact dates. A real meeting UUID cannot contain a NUL.
+    anonymous = f"\0{window[0]}/{window[1]}"
+    for row in page:
+        meeting = row if isinstance(row, dict) else {}
+        native = meeting.get("uuid")
+        identified = _identifier(native)
+        valid = _complete_list(meeting)
+        recordings = meeting.get("recording_files")
+        selected = set()
+        if isinstance(recordings, list):
+            for f in recordings:
+                try:
+                    name = _selected_name(f, include_media)
+                except RangeUnavailable:
+                    valid = False
+                    continue
+                if name is not None:
+                    ident = f["id"]
+                    selected.add(ident)
+                    files.append((native, name) if identified else (anonymous, ident))
+        if not identified:
+            missing_uuid = True
+        elif valid:
+            complete.append((native, len(recordings)))
+            # Only a successfully verified selection may reconcile conflicting
+            # formats, including old filename hashes and the ID-only marker.
+            for ident in selected:
+                resolved.append((anonymous, ident))
+                for alias in (
+                    f"{ident}.m4a",
+                    f"{ident}.mp4",
+                    f"subtitles-{ident}.vtt",
+                    "\0" + ident,
+                ):
+                    resolved.append((native, alias))
+        else:
+            incomplete.append((native, _file_minimum(meeting)))
+    remember(
+        files,
+        complete=complete,
+        incomplete=incomplete,
+        resolved_files=resolved,
+        window=window,
+        minimum=minimum,
+        reported=reported,
+    )
+    if missing_uuid or incomplete:
+        raise RangeUnavailable
 
 
 def load(args, client, *, require_complete=False, remember=None):
@@ -151,45 +262,8 @@ def load(args, client, *, require_complete=False, remember=None):
 
     extra = set(os.getenv("ZOOM_DOWNLOAD_HOSTS", "").split(",")) - {""}
 
-    def discovered(page):
-        # Keep identifiable files even when another entry on this page is malformed.
-        files, complete, incomplete, resolved_files = [], [], [], []
-        missing_uuid = False
-        for meeting in page:
-            native = meeting.get("uuid") if isinstance(meeting, dict) else None
-            if not isinstance(native, str) or not native:
-                missing_uuid = True
-                continue
-            valid = _complete_list(meeting)
-            recordings = meeting.get("recording_files")
-            selected = {}
-            if isinstance(recordings, list):
-                for f in recordings:
-                    try:
-                        name = _selected_name(f, args.media)
-                    except RangeUnavailable:
-                        valid = False
-                        continue
-                    if name is not None:
-                        ident = f["id"]
-                        # A repeated ID may have contradictory formats. Keep
-                        # one obligation by source ID instead of inventing two
-                        # archive filenames. A NUL cannot start an archive name.
-                        if ident in selected:
-                            selected[ident] = "\0" + ident
-                        else:
-                            selected[ident] = name
-            files.extend((native, name) for name in selected.values())
-            if valid:
-                complete.append((native, len(recordings)))
-                resolved_files.extend((native, "\0" + ident) for ident in selected)
-            else:
-                count = meeting.get("recording_count")
-                expected = count if type(count) is int and 0 <= count < 2**63 else 0
-                incomplete.append((native, expected))
-        remember(files, complete=complete, incomplete=incomplete, resolved_files=resolved_files)
-        if missing_uuid or incomplete:
-            raise RangeUnavailable
+    def discovered(page, **coverage):
+        _remember_files(page, args.media, remember, **coverage)
 
     for meeting in meetings(
         client,
