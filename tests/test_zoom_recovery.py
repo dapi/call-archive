@@ -666,3 +666,18 @@ def test_misplaced_uuid_cannot_change_day_on_retry(replay):
         == "range_unavailable"
     )
     assert run(page(a, b), page(c), end=21).error is None
+
+
+def test_legacy_single_meeting_history_survives_higher_total_and_failed_import(replay):
+    run, _, _, state = replay
+    with sqlite3.connect(state) as db:
+        db.execute("INSERT INTO pending_windows VALUES ('zoom','demo','2026-03-02','2026-03-20',1)")
+        for files in ((b"a",), (b"a", b"b")):
+            evidence = json.dumps([None, sorted(hashlib.sha256(x).hexdigest() for x in files)])
+            db.execute(
+                "INSERT INTO pending_groups VALUES ('zoom','demo','2026-03-02','2026-03-20',?,?)",
+                (evidence, len(files)),
+            )
+    recovered = page(meeting("X", "a", "b"), meeting("Y", "c"))
+    assert run(recovered, fail=True).error == "submission:ConnectionError"
+    assert run(recovered).error is None

@@ -224,6 +224,13 @@ class Pending:
                 self.groups.extend((bounds, {"rows": [row], "known": []}) for row in rows)
             else:
                 self.groups.append((bounds, {"rows": rows, "known": []}))
+        if legacy:
+            # Freeze the interpretation before any retry can increase the
+            # window minimum. A failed migration must leave old rows intact.
+            with db:
+                db.execute("DELETE FROM pending_groups WHERE source=? AND scope=?", self.key)
+                for bounds, snapshot in self.groups:
+                    self._save_group(bounds, snapshot)
         self.expected = dict(
             db.execute(
                 "SELECT meeting_hash, expected FROM pending_file_counts WHERE source=? AND scope=?",
@@ -238,6 +245,13 @@ class Pending:
             )
         }
         self.resolved = set()
+
+    def _save_group(self, bounds, snapshot):
+        start, end = bounds
+        self.db.execute(
+            "INSERT OR IGNORE INTO pending_groups VALUES (?, ?, ?, ?, ?, ?)",
+            (*self.key, str(start), str(end), json.dumps(snapshot), len(snapshot["rows"])),
+        )
 
     def replay(self, enumerate_inventory, start, end):
         # Recheck the exact bounds that produced a total. A new meeting on
@@ -302,10 +316,7 @@ class Pending:
                         "rows": [_group(*row) for row in anonymous],
                         "known": sorted(map(_digest, peers)),
                     }
-                    self.db.execute(
-                        "INSERT OR IGNORE INTO pending_groups VALUES (?, ?, ?, ?, ?, ?)",
-                        (*self.key, str(start), str(end), json.dumps(snapshot), len(anonymous)),
-                    )
+                    self._save_group(window, snapshot)
             self._add(_file_hash(native, name) for native, name in files)
             # Even an apparently complete row may belong to a rejected page.
             # Keep its identity until the entire scan commits successfully.
