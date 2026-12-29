@@ -155,6 +155,18 @@ def test_zoom_rejects_signals_of_incomplete_enumeration(page):
         list(zoom.iter_recordings(lambda _: page, day, day, require_complete=True))
 
 
+def test_zoom_requires_a_count_to_confirm_the_last_page_only_in_regular_mode():
+    day = date(2026, 3, 1)
+
+    def page(_):
+        return {"meetings": [{"uuid": "one"}]}
+
+    assert list(zoom.iter_recordings(page, day, day)) == [{"uuid": "one"}]
+    records = zoom.iter_recordings(page, day, day, require_complete=True)
+    with pytest.raises(zoom.RangeUnavailable):
+        next(records)
+
+
 def test_zoom_rejects_token_cycle_before_publishing_that_page():
     day = date(2026, 3, 1)
     pages = iter(

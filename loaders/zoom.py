@@ -69,9 +69,9 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False):
                     if not isinstance(identity, str) or not identity or identity in identities:
                         raise RangeUnavailable
                     identities.add(identity)
-                if expected is not None and (
-                    len(identities) > expected or (not token and len(identities) != expected)
-                ):
+                if expected is not None and len(identities) > expected:
+                    raise RangeUnavailable
+                if not token and (expected is None or len(identities) != expected):
                     raise RangeUnavailable
             yield from page["meetings"]
             if not token:
