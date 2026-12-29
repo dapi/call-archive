@@ -43,7 +43,9 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False):
         until = min(end, start + timedelta(days=27))
         params = {"from": str(start), "to": str(until), "page_size": 300}
         seen = set()
-        identities = set()
+        # Zoom page tokens expire after 15 minutes. In regular mode gather
+        # metadata for just this window before downloading or submitting files.
+        inventory = {}
         expected = None
         while True:
             page = fetch_page(dict(params))
@@ -66,20 +68,22 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False):
                     expected = total
                 for meeting in page["meetings"]:
                     identity = meeting["uuid"]
-                    if not isinstance(identity, str) or not identity or identity in identities:
+                    if not isinstance(identity, str) or not identity or identity in inventory:
                         raise RangeUnavailable
-                    identities.add(identity)
-                if expected is not None and len(identities) > expected:
+                    inventory[identity] = meeting
+                if expected is not None and len(inventory) > expected:
                     raise RangeUnavailable
-                if not token and (expected is None or len(identities) != expected):
+                if not token and (expected is None or len(inventory) != expected):
                     raise RangeUnavailable
-            yield from page["meetings"]
+            else:
+                yield from page["meetings"]
             if not token:
                 break
             if token in seen:
                 raise ValueError("Repeated Zoom page")
             seen.add(token)
             params["next_page_token"] = token
+        yield from inventory.values()
         start = until + timedelta(days=1)
 
 
@@ -111,13 +115,23 @@ def load(args, client, *, require_complete=False):
         recordings = (
             meeting["recording_files"] if require_complete else meeting.get("recording_files", [])
         )
-        if require_complete and not isinstance(recordings, list):
-            raise TypeError("Invalid Zoom recording files")
-        for f in sorted(recordings, key=lambda x: (x.get("recording_start", ""), x["id"])):
+        if require_complete:
+            if not isinstance(recordings, list):
+                raise TypeError("Invalid Zoom recording files")
+            if "recording_count" in meeting:
+                count = meeting["recording_count"]
+                if type(count) is not int or count != len(recordings):
+                    raise RangeUnavailable
+        # Count all files, then filter before sorting: CC and TB have no id.
+        selected = (
+            f
+            for f in recordings
+            if f.get("recording_type") == "audio_transcript"
+            or (args.media and f.get("file_type", "").lower() in ("m4a", "mp4"))
+        )
+        for f in sorted(selected, key=lambda x: (x.get("recording_start", ""), x["id"])):
             kind = f.get("file_type", "").lower()
             speech = f.get("recording_type") == "audio_transcript"
-            if not (speech or args.media and kind in ("m4a", "mp4")):
-                continue
             if f.get("status") != "completed":
                 if require_complete:
                     raise RangeUnavailable

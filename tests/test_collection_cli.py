@@ -41,6 +41,7 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
     cards = {}
     operations = {}
     fail_page = True
+    fail_download = True
 
     def handler(request):
         requests.append(request.url)
@@ -62,13 +63,15 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
                                 "id": "1",
                                 "file_type": "M4A",
                                 "status": "completed",
-                                "download_url": "https://zoom.us/synthetic",
+                                "download_url": f"https://zoom.us/synthetic/{index}",
                             }
                         ],
                     }
                 )
             return httpx.Response(200, json=page)
         if request.url.host == "zoom.us":
+            if fail_download and request.url.path == "/synthetic/10":
+                return httpx.Response(503, text="private download details")
             return httpx.Response(200, content=b"synthetic media")
         assert request.url.host == "archive.example"
         data = json.loads(request.content)
@@ -117,11 +120,18 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
     assert "private provider details" not in failure.out + failure.err
     failed = json.loads(failure.out)
     assert failed["checked_until"] is None
-    assert failed["completed"] == 10 and failed["error"] == "enumeration:HTTPStatusError"
+    assert failed["completed"] == 0 and failed["error"] == "enumeration:HTTPStatusError"
+    assert not imports
     assert main(status) == 1
     assert json.loads(capsys.readouterr().out) == failed
 
     fail_page = False
+    assert main(regular + ["--available-since", str(day)]) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["completed"] == 10 and failed["error"] == "enumeration:HTTPStatusError"
+    assert failed["checked_until"] is None
+
+    fail_download = False
     assert main(regular + ["--available-since", str(day)]) == 0
     replayed = [f"synthetic-{i}" for i in range(11)]
     assert imports == replayed[:10] + replayed
@@ -167,7 +177,7 @@ def test_zoom_requires_a_count_to_confirm_the_last_page_only_in_regular_mode():
         next(records)
 
 
-def test_zoom_rejects_token_cycle_before_publishing_that_page():
+def test_zoom_rejects_token_cycle_before_publishing_the_window():
     day = date(2026, 3, 1)
     pages = iter(
         [
@@ -176,7 +186,6 @@ def test_zoom_rejects_token_cycle_before_publishing_that_page():
         ]
     )
     records = zoom.iter_recordings(lambda _: next(pages), day, day, require_complete=True)
-    assert next(records)["uuid"] == "first"
     with pytest.raises(zoom.RangeUnavailable):
         next(records)
 
@@ -197,3 +206,103 @@ def test_zoom_splits_long_range_without_gaps():
         ("2026-03-29", "2026-04-25"),
         ("2026-04-26", "2026-05-01"),
     ]
+
+
+def audio_meeting(identity):
+    return {
+        "uuid": identity,
+        "start_time": "2026-03-01T12:00:00Z",
+        "recording_count": 1,
+        "recording_files": [
+            {
+                "id": "one",
+                "file_type": "M4A",
+                "status": "completed",
+                "download_url": "https://zoom.us/audio",
+            }
+        ],
+    }
+
+
+def load_zoom(monkeypatch, handler, *, regular=True):
+    monkeypatch.setenv("ZOOM_ACCESS_TOKEN", "synthetic")
+    args = parse(
+        ["zoom", "--scope", "demo", "--media", "--since", "2026-03-01", "--until", "2026-03-01"]
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        return list(zoom.load(args, client, require_complete=regular))
+
+
+@pytest.mark.parametrize("reported", [1, -1, "0", False, None])
+def test_zoom_rejects_inconsistent_file_count(monkeypatch, reported):
+    meeting = dict(audio_meeting("one"), recording_count=reported, recording_files=[])
+
+    def handler(request):
+        return httpx.Response(200, json={"total_records": 1, "meetings": [meeting]})
+
+    with pytest.raises(zoom.RangeUnavailable):
+        load_zoom(monkeypatch, handler)
+    assert load_zoom(monkeypatch, handler, regular=False) == []
+
+
+@pytest.mark.parametrize("regular", [True, False])
+def test_zoom_counts_but_does_not_sort_unselected_files_without_ids(monkeypatch, regular):
+    meeting = audio_meeting("one")
+    meeting["recording_count"] = 3
+    meeting["recording_files"].extend([{"file_type": "CC"}, {"file_type": "TB"}])
+
+    def handler(request):
+        if request.url.host == "api.zoom.us":
+            return httpx.Response(200, json={"total_records": 1, "meetings": [meeting]})
+        assert request.url.path == "/audio"
+        return httpx.Response(200, content=b"synthetic audio")
+
+    (item,) = load_zoom(monkeypatch, handler, regular=regular)
+    assert [f["name"] for f in item["artifacts"]] == ["one.m4a"]
+
+
+def test_zoom_finishes_pagination_before_slow_media_downloads(monkeypatch):
+    elapsed = 0
+    requests = []
+
+    def handler(request):
+        nonlocal elapsed
+        if request.url.host == "api.zoom.us":
+            token = request.url.params.get("next_page_token")
+            requests.append(token)
+            if token and elapsed >= 900:
+                return httpx.Response(400, json={"error": "expired"})
+            page = {"total_records": 2, "meetings": [audio_meeting(token or "first")]}
+            if not token:
+                page["next_page_token"] = "second"
+            return httpx.Response(200, json=page)
+        requests.append("download")
+        elapsed += 901
+        return httpx.Response(200, content=b"synthetic audio")
+
+    assert [r["native_id"] for r in load_zoom(monkeypatch, handler)] == ["first", "second"]
+    assert requests == [None, "second", "download", "download"]
+
+
+@pytest.mark.parametrize("regular", [False, True])
+def test_zoom_only_buffers_the_current_window_in_regular_mode(regular):
+    requests = []
+
+    def page(params):
+        requests.append(params["from"])
+        token = params.get("next_page_token")
+        return {
+            "total_records": 2,
+            "meetings": [{"uuid": token or "first"}],
+            "next_page_token": "" if token else "second",
+        }
+
+    records = zoom.iter_recordings(
+        page, date(2026, 3, 1), date(2026, 3, 29), require_complete=regular
+    )
+    assert next(records)["uuid"] == "first"
+    assert requests == ["2026-03-01"] * (2 if regular else 1)
+    assert next(records)["uuid"] == "second"
+    assert requests == ["2026-03-01", "2026-03-01"]
+    assert next(records)["uuid"] == "first"
+    assert requests[-1] == "2026-03-29"

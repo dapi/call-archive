@@ -208,3 +208,46 @@ def test_interrupt_preserves_previous_checkpoint(tmp_path):
     )
     assert inventory.windows[-2:] == [(day(3), day(21)), (day(3), day(22))]
     assert delivered == ["after-outage"]
+
+
+def test_failed_submissions_must_reappear_and_verify_before_advancing(tmp_path):
+    state = tmp_path / "checkpoint.sqlite"
+    inventory = Inventory()
+    failing = set()
+
+    def submit_item(item):
+        if item["native_id"] in failing:
+            raise ConnectionError("private response")
+
+    def run(end, scope="demo"):
+        return collect(
+            state,
+            source="zoom",
+            scope=scope,
+            since=day(1),
+            until=day(end),
+            overlap_days=2,
+            enumerate_records=inventory,
+            submit_record=submit_item,
+        )
+
+    assert run(3).checked_until == str(day(3))
+    failing.update(["missing-one", "missing-two"])
+    inventory.rows = [(5, "missing-one")]
+    assert run(20).error == "submission:ConnectionError"
+    inventory.rows = [(6, "missing-two")]
+    assert run(21).error == "submission:ConnectionError"
+    inventory.rows = []
+    missing = run(22)
+    assert missing.error == "range_unavailable"
+    assert missing.checked_until == str(day(3))
+    assert read_status(state, source="zoom", scope="demo") == missing
+    assert run(22, scope="other").error is None
+    failing.clear()
+    inventory.rows = [(6, "missing-two")]
+    assert run(23).error == "range_unavailable"
+    inventory.rows = [(5, "missing-one")]
+    restored = run(24)
+    assert restored.error is None and restored.checked_until == str(day(24))
+    assert b"missing-one" not in state.read_bytes()
+    assert b"missing-two" not in state.read_bytes()

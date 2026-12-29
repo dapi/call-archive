@@ -1,5 +1,6 @@
 """Date checkpoints for sources that can exhaustively enumerate a bounded window."""
 
+import hashlib
 import sqlite3
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
@@ -48,6 +49,16 @@ CREATE TABLE IF NOT EXISTS collection (
 """
 
 
+PENDING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pending_submissions (
+    source TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    record_hash BLOB NOT NULL,
+    PRIMARY KEY (source, scope, record_hash)
+)
+"""
+
+
 def _read(db, source, scope):
     row = db.execute(
         "SELECT * FROM collection WHERE source = ? AND scope = ?", (source, scope)
@@ -77,8 +88,9 @@ def collect(path, *, source, scope, since, until, overlap_days, enumerate_record
     if not source or not scope or overlap_days < 1 or since > until:
         raise ValueError("Invalid collection bounds or identity")
     with closing(sqlite3.connect(path, timeout=0)) as db, db:
-        db.execute(SCHEMA)
         db.execute("BEGIN IMMEDIATE")
+        db.execute(SCHEMA)
+        db.execute(PENDING_SCHEMA)
         previous = _read(db, source, scope)
         checked_since = previous.checked_since if previous else None
         checked_until = previous.checked_until if previous else None
@@ -94,6 +106,17 @@ def collect(path, *, source, scope, since, until, overlap_days, enumerate_record
             # Reducing overlap must not drop any part of a known failed window.
             start = min(start, date.fromisoformat(previous.attempted_since))
 
+        # A complete page count on retry cannot prove that an earlier failed
+        # submission is still present. Keep only opaque identities, scoped like
+        # the checkpoint, and clear each one only after a verified submission.
+        pending = {
+            row[0]
+            for row in db.execute(
+                "SELECT record_hash FROM pending_submissions WHERE source=? AND scope=?",
+                (source, scope),
+            )
+        }
+        previous_pending = pending.copy()
         completed, error, phase = 0, None, "enumeration"
         try:
             # Close suspended generators on a failed write (e.g. source files).
@@ -103,9 +126,14 @@ def collect(path, *, source, scope, since, until, overlap_days, enumerate_record
                     stack.callback(records.close)
                 for item in records:
                     phase = "submission"
+                    identity = hashlib.sha256(item["native_id"].encode()).digest()
+                    pending.add(identity)
                     submit_record(item)
+                    pending.remove(identity)
                     completed += 1
                     phase = "enumeration"
+            if pending:
+                raise RangeUnavailable
         except RangeUnavailable as exc:
             error = (
                 "range_unavailable" if phase == "enumeration" else f"{phase}:{type(exc).__name__}"
@@ -115,6 +143,14 @@ def collect(path, *, source, scope, since, until, overlap_days, enumerate_record
         else:
             checked_since, checked_until = str(start), str(until)
 
+        if pending != previous_pending:
+            db.execute(
+                "DELETE FROM pending_submissions WHERE source=? AND scope=?", (source, scope)
+            )
+            db.executemany(
+                "INSERT INTO pending_submissions VALUES (?, ?, ?)",
+                ((source, scope, key) for key in pending),
+            )
         status = Status(
             source,
             scope,
