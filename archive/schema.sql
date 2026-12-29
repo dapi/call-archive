@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     indexed_at timestamptz,
     UNIQUE(artifact_id,offset_chars)
 );
+-- Existing chunks can have LF-only coordinates; only new writes opt in.
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS citation_v2 boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS chunks_fts ON chunks USING gin(lexemes);
 CREATE INDEX IF NOT EXISTS chunks_unindexed ON chunks(id) WHERE embedding IS NULL;
 CREATE TABLE IF NOT EXISTS term_windows (
