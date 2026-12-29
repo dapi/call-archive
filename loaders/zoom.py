@@ -2,6 +2,7 @@ import os
 import re
 from datetime import timedelta
 
+from .collection import RangeUnavailable
 from .common import download, media, record, text_file
 
 
@@ -24,7 +25,7 @@ def transcript_from_vtt(raw: bytes) -> str:
     return "\n\n".join(cues) + "\n"
 
 
-def meetings(client, start, end, headers):
+def meetings(client, start, end, headers, *, require_complete=False):
     def fetch(params):
         return (
             client.get(
@@ -34,20 +35,45 @@ def meetings(client, start, end, headers):
             .json()
         )
 
-    return iter_recordings(fetch, start, end)
+    return iter_recordings(fetch, start, end, require_complete=require_complete)
 
 
-def iter_recordings(fetch_page, start, end):
+def iter_recordings(fetch_page, start, end, *, require_complete=False):
     while start <= end:
         until = min(end, start + timedelta(days=27))
         params = {"from": str(start), "to": str(until), "page_size": 300}
         seen = set()
+        identities = set()
+        expected = None
         while True:
             page = fetch_page(dict(params))
             if not isinstance(page.get("meetings"), list):
                 raise TypeError("Invalid Zoom inventory")
-            yield from page["meetings"]
             token = page.get("next_page_token")
+            if require_complete:
+                if page.get("from", str(start)) != str(start) or page.get("to", str(until)) != str(
+                    until
+                ):
+                    raise RangeUnavailable
+                if token is not None and not isinstance(token, str):
+                    raise TypeError("Invalid Zoom page token")
+                if token and token in seen:
+                    raise RangeUnavailable
+                if "total_records" in page:
+                    total = page["total_records"]
+                    if type(total) is not int or total < 0 or expected not in (None, total):
+                        raise RangeUnavailable
+                    expected = total
+                for meeting in page["meetings"]:
+                    identity = meeting["uuid"]
+                    if not isinstance(identity, str) or not identity or identity in identities:
+                        raise RangeUnavailable
+                    identities.add(identity)
+                if expected is not None and len(identities) > expected:
+                    raise RangeUnavailable
+                if not token and (expected is None or len(identities) != expected):
+                    raise RangeUnavailable
+            yield from page["meetings"]
             if not token:
                 break
             if token in seen:
@@ -57,7 +83,7 @@ def iter_recordings(fetch_page, start, end):
         start = until + timedelta(days=1)
 
 
-def load(args, client):
+def load(args, client, *, require_complete=False):
     token = os.getenv("ZOOM_ACCESS_TOKEN")
     if not token:
         token = (
@@ -78,17 +104,23 @@ def load(args, client):
         return host in ("zoom.us", "zoom.com") or host.endswith((".zoom.us", ".zoom.com"))
 
     extra = set(os.getenv("ZOOM_DOWNLOAD_HOSTS", "").split(",")) - {""}
-    for meeting in meetings(client, args.since, args.until, headers):
+    for meeting in meetings(
+        client, args.since, args.until, headers, require_complete=require_complete
+    ):
         files, parts = [], []
-        for f in sorted(
-            meeting.get("recording_files", []),
-            key=lambda x: (x.get("recording_start", ""), x["id"]),
-        ):
+        recordings = (
+            meeting["recording_files"] if require_complete else meeting.get("recording_files", [])
+        )
+        if require_complete and not isinstance(recordings, list):
+            raise TypeError("Invalid Zoom recording files")
+        for f in sorted(recordings, key=lambda x: (x.get("recording_start", ""), x["id"])):
             kind = f.get("file_type", "").lower()
             speech = f.get("recording_type") == "audio_transcript"
-            if f.get("status") != "completed" or not (
-                speech or args.media and kind in ("m4a", "mp4")
-            ):
+            if not (speech or args.media and kind in ("m4a", "mp4")):
+                continue
+            if f.get("status") != "completed":
+                if require_complete:
+                    raise RangeUnavailable
                 continue
             data = download(client, f["download_url"], trusted, headers, extra)
             if f.get("file_size") and len(data) != int(f["file_size"]):
