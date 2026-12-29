@@ -71,7 +71,7 @@ def parse(argv=None):
             sub.add_argument(
                 "--repair-blank-ids",
                 action="store_true",
-                help="Прочитать из stdin подтверждённые замены старых пробельных ID",
+                help="Прочитать из stdin замены старых ID с пробелами по краям или из одних пробелов",
             )
             sub.add_argument("--overlap-days", type=int, help="Дней перекрытия (по умолчанию 14)")
             sub.add_argument(
