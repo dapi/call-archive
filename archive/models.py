@@ -59,13 +59,24 @@ class Artifact(Request):
     text: str | None = None
     base64_data: str | None = None
     locator: dict | None = None
+    # Absent on legacy requests, including in their stored operation fingerprints.
+    upload_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
     sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     size: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def one_source(self):
-        if sum(x is not None for x in (self.text, self.base64_data, self.locator)) != 1:
+        if (
+            sum(x is not None for x in (self.text, self.base64_data, self.locator, self.upload_id))
+            != 1
+        ):
             raise ValueError("Supply exactly one artifact source")
+        if self.upload_id is not None and (
+            self.role not in {"audio", "video", "preview", "attachment"}
+            or not self.sha256
+            or not self.size
+        ):
+            raise ValueError("Uploaded media requires a binary role, checksum and positive size")
         if self.locator is not None and (not self.sha256 or self.size is None):
             raise ValueError("Existing media requires checksum and size")
         return self

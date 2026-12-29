@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -32,10 +33,20 @@ def limit():
     return size * 1024 * 1024
 
 
-def read(path: Path):
+def check_file(path: Path):
     if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= limit():
         raise ValueError("Missing or oversized file")
+
+
+def read(path: Path):
+    check_file(path)
     return path.read_bytes()
+
+
+def chunks(path):
+    check_file(path)
+    with path.open("rb") as source:
+        yield from iter(lambda: source.read(1024 * 1024), b"")
 
 
 def media(data, name):
@@ -45,7 +56,12 @@ def media(data, name):
         ".ogg": "audio/ogg",
         ".wav": "audio/wav",
     }.get(Path(name).suffix.lower(), mimetypes.guess_type(name)[0])
-    if not data or len(data) > limit() or not mime or not mime.startswith(("audio/", "video/")):
+    if not mime or not mime.startswith(("audio/", "video/")):
+        raise ValueError("Invalid media")
+    if isinstance(data, Path):
+        check_file(data)
+        return {"name": name, "role": mime.split("/")[0], "mime": mime, "_source": data}
+    if not data or len(data) > limit():
         raise ValueError("Invalid media")
     return {
         "name": name,
@@ -55,7 +71,11 @@ def media(data, name):
     }
 
 
-def download(client, url, allowed, headers=None, redirect_hosts=()):
+def file_media(path, name, args):
+    return media(path if args.stream else read(path), name)
+
+
+def download(client, url, allowed, headers=None, redirect_hosts=(), *, output=None):
     import httpx
 
     original = allowed
@@ -81,12 +101,12 @@ def download(client, url, allowed, headers=None, redirect_hosts=()):
             response.raise_for_status()
             if int(response.headers.get("content-length", 0)) > limit():
                 raise ValueError("Oversized download")
-            data = bytearray()
-            for chunk in response.iter_bytes(65536):
-                if len(data) + len(chunk) > limit():
-                    raise ValueError("Oversized download")
-                data.extend(chunk)
-            return bytes(data)
+            with output.open("xb") if output else io.BytesIO() as data:
+                for chunk in response.iter_bytes(65536):
+                    if data.tell() + len(chunk) > limit():
+                        raise ValueError("Oversized download")
+                    data.write(chunk)
+                return output if output else data.getvalue()
     raise ValueError("Too many redirects")
 
 
@@ -126,6 +146,13 @@ def identity(args, native_id):
     return args.source, "saved-messages" if args.source == "telegram" else "", native_id
 
 
+def artifact_sha(file):
+    if "sha256" in file:
+        return file["sha256"]
+    raw = file["text"].encode() if "text" in file else base64.b64decode(file["base64_data"])
+    return hashlib.sha256(raw).hexdigest()
+
+
 def submit(client, args, item):
     from archive.models import Import
 
@@ -133,6 +160,21 @@ def submit(client, args, item):
     data = dict(
         item, authority=authority, scope=scope, native_id=native, projects=sorted(set(args.project))
     )
+    # Paths never enter the operation ID, request JSON or archive metadata.
+    sources = {}
+    data["artifacts"] = [dict(f) for f in data["artifacts"]]
+    for i, file in enumerate(data["artifacts"]):
+        if "_source" not in file:
+            continue
+        path = sources[i] = file.pop("_source")
+        sha = hashlib.sha256()
+        size = 0
+        for chunk in chunks(path):
+            sha.update(chunk)
+            size += len(chunk)
+            if size > limit():
+                raise ValueError("Oversized file")
+        file.update(sha256=sha.hexdigest(), size=size)
     if args.legacy_identity and args.apply:
         # Keep names of identical media from historical exporters. Only look up
         # the explicit source namespace. API authorization still applies.
@@ -147,21 +189,40 @@ def submit(client, args, item):
             names = {(a["role"], a["sha256"]): a["name"] for a in card["artifacts"]}
             files = []
             for f in data["artifacts"]:
-                raw = f["text"].encode() if "text" in f else base64.b64decode(f["base64_data"])
-                name = names.get((f["role"], hashlib.sha256(raw).hexdigest()), f["name"])
+                name = names.get((f["role"], artifact_sha(f)), f["name"])
                 files.append(dict(f, name=name))
             data["artifacts"] = files
     operation = "loader-" + digest(data)
+    for i in sources:
+        # Validate the complete manifest before any PUT, including in offline preview.
+        data["artifacts"][i]["upload_id"] = "00000000-0000-0000-0000-000000000000"
     payload = Import(operation_id=operation, **data).model_dump(mode="json", exclude_none=True)
     if not args.apply:
         return "preview"
+    for i, path in sources.items():
+        file = payload["artifacts"][i]
+        receipt = (
+            client.put(
+                "uploads",
+                content=chunks(path),
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Content-Size": str(file["size"]),
+                    "X-Content-SHA256": file["sha256"],
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        if receipt["sha256"] != file["sha256"] or receipt["size"] != file["size"]:
+            raise ValueError("Upload verification failed")
+        file["upload_id"] = receipt["upload_id"]
     result = client.post("import_call", json=payload).raise_for_status().json()
     key = result["call_id"]
     card = client.post("get_call", json={"key": key}).raise_for_status().json()
     saved = {(a["name"], a["role"], a["sha256"]): a["id"] for a in card["artifacts"]}
     for file in payload["artifacts"]:
-        raw = file["text"].encode() if "text" in file else base64.b64decode(file["base64_data"])
-        ident = saved[file["name"], file["role"], hashlib.sha256(raw).hexdigest()]
+        ident = saved[file["name"], file["role"], artifact_sha(file)]
         if args.asr and not card["preferred"] and file["role"] in ("audio", "video"):
             client.post(
                 "retranscribe", json={"key": key, "media_id": ident, "operation_id": "asr-" + ident}

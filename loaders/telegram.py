@@ -120,5 +120,8 @@ def load(args, client):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / ("voice.ogg" if kind == "voice" else "video.mp4")
             download(chat, key, path)
+            if args.stream:
+                yield record(key, "Telegram", message["date"], [media(path, path.name)])
+                continue
             item = media(read(path), path.name)
         yield record(key, "Telegram", message["date"], [item])

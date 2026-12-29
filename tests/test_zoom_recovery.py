@@ -6,6 +6,7 @@ import json
 import sqlite3
 from copy import deepcopy
 from datetime import date
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -32,12 +33,42 @@ def meeting(uuid, *ids):
     }
 
 
+class ArchiveMedia:
+    """Model the two media transports with a new receipt for every PUT."""
+
+    def __init__(self, stream):
+        self.flags = [] if stream else ["--base64"]
+        self.uploads = {}
+
+    def upload(self, request):
+        assert not self.flags and request.method == "PUT"
+        size = len(request.content)
+        sha = hashlib.sha256(request.content).hexdigest()
+        assert request.headers["x-content-size"] == str(size)
+        assert request.headers["x-content-sha256"] == sha
+        receipt = str(uuid4())
+        self.uploads[receipt] = sha
+        return httpx.Response(200, json={"upload_id": receipt, "size": size, "sha256": sha})
+
+    def sha(self, artifact):
+        if self.flags:
+            assert "upload_id" not in artifact
+            return hashlib.sha256(base64.b64decode(artifact["base64_data"])).hexdigest()
+        assert "base64_data" not in artifact
+        return self.uploads[artifact["upload_id"]]
+
+
+@pytest.fixture(params=[True, False], ids=["stream", "base64"])
+def archive_media(request):
+    return ArchiveMedia(request.param)
+
+
 @pytest.mark.parametrize(
     "fault",
     ["page", "download", "later", "subset", "interrupt", "verify", "malformed", "missing_ids"],
 )
 def test_lost_inventory_blocks_checkpoint_until_each_file_is_verified(
-    fault, tmp_path, monkeypatch, capsys
+    fault, tmp_path, monkeypatch, capsys, archive_media
 ):
     state = tmp_path / "zoom.sqlite"
     first = meeting("meeting-A", "file-one", "file-two")
@@ -61,6 +92,8 @@ def test_lost_inventory_blocks_checkpoint_until_each_file_is_verified(
                 return httpx.Response(503)
             return httpx.Response(200, content=request.url.path.encode())
         assert request.url.host == "archive.example"
+        if request.url.path == "/v1/uploads":
+            return archive_media.upload(request)
         data = json.loads(request.content)
         if request.url.path.endswith("/import_call"):
             if day == 21:
@@ -74,7 +107,7 @@ def test_lost_inventory_blocks_checkpoint_until_each_file_is_verified(
                     "name": f["name"],
                     "role": f["role"],
                     "id": f["name"],
-                    "sha256": hashlib.sha256(base64.b64decode(f["base64_data"])).hexdigest(),
+                    "sha256": archive_media.sha(f),
                 }
             return httpx.Response(200, json={"call_id": key})
         assert request.url.path.endswith("/get_call")
@@ -95,6 +128,7 @@ def test_lost_inventory_blocks_checkpoint_until_each_file_is_verified(
         return main(
             [
                 "zoom",
+                *archive_media.flags,
                 "--checkpoint",
                 str(state),
                 "--scope",
@@ -153,7 +187,7 @@ def test_lost_inventory_blocks_checkpoint_until_each_file_is_verified(
     "case",
     ["no_count", "lower_count", "empty", "rejected", "later_page", "duplicate", "mixed_types"],
 )
-def test_incomplete_inventory_needs_a_valid_full_window(case, tmp_path, monkeypatch):
+def test_incomplete_inventory_needs_a_valid_full_window(case, tmp_path, monkeypatch, archive_media):
     state = tmp_path / "inventory.sqlite"
     full = meeting("same-meeting", "a", "b")
     partial = meeting("same-meeting", "a")
@@ -190,13 +224,15 @@ def test_incomplete_inventory_needs_a_valid_full_window(case, tmp_path, monkeypa
             requests.append(request.url.path)
             return httpx.Response(200, content=request.url.path.encode())
         assert request.url.host == "archive.example"
+        if request.url.path == "/v1/uploads":
+            return archive_media.upload(request)
         if request.url.path.endswith("/import_call"):
             for f in json.loads(request.content)["artifacts"]:
                 saved[f["name"]] = {
                     "name": f["name"],
                     "role": f["role"],
                     "id": f["name"],
-                    "sha256": hashlib.sha256(base64.b64decode(f["base64_data"])).hexdigest(),
+                    "sha256": archive_media.sha(f),
                 }
             return httpx.Response(200, json={"call_id": "same-meeting"})
         assert request.url.path.endswith("/get_call")
@@ -214,6 +250,7 @@ def test_incomplete_inventory_needs_a_valid_full_window(case, tmp_path, monkeypa
         return main(
             [
                 "zoom",
+                *archive_media.flags,
                 "--scope",
                 "demo",
                 "--apply",
@@ -466,7 +503,7 @@ def test_anonymous_files_cannot_be_split_between_meetings(replay):
 
 @pytest.mark.parametrize("legacy_key", ["   .m4a", "\0   "])
 def test_legacy_blank_repair_needs_explicit_mapping_and_verified_import(
-    tmp_path, monkeypatch, capsys, legacy_key
+    tmp_path, monkeypatch, capsys, legacy_key, archive_media
 ):
     import io
     import sys
@@ -474,6 +511,7 @@ def test_legacy_blank_repair_needs_explicit_mapping_and_verified_import(
     state = tmp_path / "old.sqlite"
     args = [
         "zoom",
+        *archive_media.flags,
         "--scope",
         "test",
         "--apply",
@@ -498,7 +536,11 @@ def test_legacy_blank_repair_needs_explicit_mapping_and_verified_import(
         if req.url.host == "zoom.us":
             return httpx.Response(200, content=b"x")
         assert req.url.host == "archive.example"
+        if req.url.path == "/v1/uploads":
+            return archive_media.upload(req)
         if req.url.path.endswith("/import_call"):
+            (artifact,) = json.loads(req.content)["artifacts"]
+            assert archive_media.sha(artifact) == hashlib.sha256(b"x").hexdigest()
             return httpx.Response(200, json={"call_id": "A"})
         return httpx.Response(
             503 if fail else 200,

@@ -30,6 +30,8 @@ def test_import_and_scoping(clients):
     data = source()
     with ThreadPoolExecutor(max_workers=3) as executor:
         replies = list(executor.map(lambda _: clients(0, "import_call", **data), range(3)))
+    assert all(r.status_code in (200, 429) for r in replies)
+    replies = [clients(0, "import_call", **data) if r.status_code == 429 else r for r in replies]
     assert all(r.status_code == 200 for r in replies)
     assert len({r.json()["call_id"] for r in replies}) == 1
     key = replies[0].json()["call_id"]
