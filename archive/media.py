@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 from urllib.parse import urlparse
@@ -27,9 +28,16 @@ def s3():
 
 def object_args(locator):
     uri = urlparse(locator.get("uri", ""))
+    primary = os.environ["S3_BUCKET"]
+    prefixes = json.loads(os.getenv("S3_READ_PREFIXES", "[]"))
+    if not isinstance(prefixes, list) or any(
+        not isinstance(p, str) or not re.fullmatch(r"s3://[a-z0-9.-]+/sources/(?:[\w.-]+/)*", p)
+        for p in prefixes
+    ):
+        raise ValueError("Invalid S3_READ_PREFIXES")
     if (
         uri.scheme != "s3"
-        or uri.netloc != os.environ["S3_BUCKET"]
+        or (uri.netloc != primary and not any(locator["uri"].startswith(p) for p in prefixes))
         or not uri.path.startswith("/sources/")
     ):
         raise HTTPException(422, "Недопустимый адрес записи")

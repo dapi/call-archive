@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from urllib.parse import quote
 
 from fastapi import HTTPException
@@ -135,6 +136,9 @@ def read(db, user, req):
                 "end_line": int(match[4]),
             }
         )
+    prefix = os.getenv("LEGACY_SOURCE_PREFIX")
+    if prefix and req.key.startswith(prefix):
+        req = req.model_copy(update={"key": "legacy://sources/" + req.key.removeprefix(prefix)})
     if req.key.startswith("legacy://sources/"):
         import re
 
@@ -256,6 +260,17 @@ def ingest(db, user, req):
     key = req.source_key or "/".join(
         quote(x, safe="") for x in (req.authority, req.scope, req.native_id) if x
     )
+    if (
+        os.getenv("LEGACY_ZOOM_KEYS") == "1"
+        and req.authority == "zoom"
+        and not req.scope
+        and not req.source_key
+    ):
+        import re
+
+        if not re.fullmatch(r"[a-zA-Z0-9+/]+={0,2}", req.native_id):
+            raise HTTPException(422, "Некорректный UUID Zoom")
+        key = "zoom/" + req.native_id.rstrip("=").replace("+", "-").replace("/", "_")
     if len(key) > 1024:
         raise HTTPException(422, "Слишком длинный ключ")
     identity = (req.authority, req.scope, req.native_id)
@@ -310,7 +325,12 @@ def ingest(db, user, req):
             chosen = ident
     if req.preferred and not chosen:
         raise HTTPException(422, "Предпочтительный текст отсутствует")
-    refresh = migrator and req.metadata.get("processor") == "import-worker" and not created
+    refresh = (
+        migrator
+        and req.metadata.get("processor")
+        in ("import-worker", os.getenv("LEGACY_PROCESSOR") or "import-worker")
+        and not created
+    )
     derived = dict(c.get("derived") or {})
     if refresh:
         # A new provider version never overrides an operator edit or grants access.

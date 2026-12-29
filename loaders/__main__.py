@@ -30,7 +30,13 @@ def parse(argv=None):
     commands = cli.add_subparsers(dest="source", required=True)
     for name in SOURCES:
         sub = commands.add_parser(name)
-        sub.add_argument("--scope", required=True, help="Стабильный псевдоним аккаунта")
+        identity = sub.add_mutually_exclusive_group(required=True)
+        identity.add_argument(
+            "--legacy-identity",
+            action="store_true",
+            help="Сохранить идентификаторы старого однопользовательского архива",
+        )
+        identity.add_argument("--scope", help="Стабильный псевдоним аккаунта")
         sub.add_argument("--project", action="append", default=[])
         sub.add_argument("--apply", action="store_true", help="Записать в архив")
         sub.add_argument("--asr", action="store_true", help="Запросить ASR для записи без текста")
@@ -51,7 +57,7 @@ def parse(argv=None):
             sub.add_argument("--file", type=Path)
             sub.add_argument("--transcript", type=Path)
     args = cli.parse_args(argv)
-    if args.limit < 1 or args.offset < 0 or not args.scope.strip():
+    if args.limit < 1 or args.offset < 0 or (args.scope is not None and not args.scope.strip()):
         cli.error("Нужны положительный лимит и непустой scope")
     if hasattr(args, "since") and args.since > args.until:
         cli.error("Неверный диапазон дат")
