@@ -25,7 +25,7 @@ def transcript_from_vtt(raw: bytes) -> str:
     return "\n\n".join(cues) + "\n"
 
 
-def meetings(client, start, end, headers, *, require_complete=False):
+def meetings(client, start, end, headers, *, require_complete=False, on_page=None):
     def fetch(params):
         return (
             client.get(
@@ -35,10 +35,10 @@ def meetings(client, start, end, headers, *, require_complete=False):
             .json()
         )
 
-    return iter_recordings(fetch, start, end, require_complete=require_complete)
+    return iter_recordings(fetch, start, end, require_complete=require_complete, on_page=on_page)
 
 
-def iter_recordings(fetch_page, start, end, *, require_complete=False):
+def iter_recordings(fetch_page, start, end, *, require_complete=False, on_page=None):
     while start <= end:
         until = min(end, start + timedelta(days=27))
         params = {"from": str(start), "to": str(until), "page_size": 300}
@@ -57,6 +57,9 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False):
                     until
                 ):
                     raise RangeUnavailable
+                # Even a broken continuation token must not discard known files.
+                if on_page is not None:
+                    on_page(page["meetings"])
                 if token is not None and not isinstance(token, str):
                     raise TypeError("Invalid Zoom page token")
                 if token and token in seen:
@@ -87,7 +90,32 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False):
         start = until + timedelta(days=1)
 
 
-def load(args, client, *, require_complete=False):
+def _selected_name(f, include_media):
+    # Use the same stable, ID-based name for discovery and archive verification.
+    # CC and TB do not have IDs and are never selected.
+    if not isinstance(f, dict):
+        raise RangeUnavailable
+    kind = f.get("file_type", "")
+    if not isinstance(kind, str):
+        raise RangeUnavailable
+    speech = f.get("recording_type") == "audio_transcript"
+    if not (speech or include_media and kind.lower() in ("m4a", "mp4")):
+        return None
+    ident = f.get("id")
+    if not isinstance(ident, str) or not ident:
+        raise RangeUnavailable
+    return f"subtitles-{ident}.vtt" if speech else f"{ident}.{kind.lower()}"
+
+
+def _complete_list(meeting):
+    files = meeting.get("recording_files")
+    if not isinstance(files, list):
+        return False
+    count = meeting.get("recording_count", len(files))
+    return type(count) is int and count == len(files)
+
+
+def load(args, client, *, require_complete=False, remember=None):
     token = os.getenv("ZOOM_ACCESS_TOKEN")
     if not token:
         token = (
@@ -108,30 +136,51 @@ def load(args, client, *, require_complete=False):
         return host in ("zoom.us", "zoom.com") or host.endswith((".zoom.us", ".zoom.com"))
 
     extra = set(os.getenv("ZOOM_DOWNLOAD_HOSTS", "").split(",")) - {""}
+
+    def discovered(page):
+        # Keep identifiable files even when another entry on this page is malformed.
+        files, complete, incomplete = [], [], []
+        missing_uuid = False
+        for meeting in page:
+            native = meeting.get("uuid") if isinstance(meeting, dict) else None
+            if not isinstance(native, str) or not native:
+                missing_uuid = True
+                continue
+            valid = _complete_list(meeting)
+            recordings = meeting.get("recording_files")
+            if isinstance(recordings, list):
+                for f in recordings:
+                    try:
+                        name = _selected_name(f, args.media)
+                    except RangeUnavailable:
+                        valid = False
+                        continue
+                    if name is not None:
+                        files.append((native, name))
+            if valid:
+                complete.append(native)
+            else:
+                incomplete.append(native)
+        remember(files, complete=complete, incomplete=incomplete)
+        if missing_uuid or incomplete:
+            raise RangeUnavailable
+
     for meeting in meetings(
-        client, args.since, args.until, headers, require_complete=require_complete
+        client,
+        args.since,
+        args.until,
+        headers,
+        require_complete=require_complete,
+        on_page=discovered if remember is not None else None,
     ):
         files, parts = [], []
-        recordings = (
-            meeting["recording_files"] if require_complete else meeting.get("recording_files", [])
-        )
-        if require_complete:
-            if not isinstance(recordings, list):
-                raise TypeError("Invalid Zoom recording files")
-            if "recording_count" in meeting:
-                count = meeting["recording_count"]
-                if type(count) is not int or count != len(recordings):
-                    raise RangeUnavailable
-        # Count all files, then filter before sorting: CC and TB have no id.
-        selected = (
-            f
-            for f in recordings
-            if f.get("recording_type") == "audio_transcript"
-            or (args.media and f.get("file_type", "").lower() in ("m4a", "mp4"))
-        )
-        for f in sorted(selected, key=lambda x: (x.get("recording_start", ""), x["id"])):
-            kind = f.get("file_type", "").lower()
-            speech = f.get("recording_type") == "audio_transcript"
+        if require_complete and not _complete_list(meeting):
+            raise RangeUnavailable
+        recordings = meeting.get("recording_files", [])
+        selected = [(name, f) for f in recordings if (name := _selected_name(f, args.media))]
+        for name, f in sorted(
+            selected, key=lambda pair: (pair[1].get("recording_start", ""), pair[1]["id"])
+        ):
             if f.get("status") != "completed":
                 if require_complete:
                     raise RangeUnavailable
@@ -139,18 +188,18 @@ def load(args, client, *, require_complete=False):
             data = download(client, f["download_url"], trusted, headers, extra)
             if f.get("file_size") and len(data) != int(f["file_size"]):
                 raise ValueError("Incomplete Zoom file")
-            if speech:
+            if f.get("recording_type") == "audio_transcript":
                 vtt = data.decode("utf-8-sig")
                 parts.append(transcript_from_vtt(data))
                 files.append(
                     dict(
-                        text_file(vtt, f"subtitles-{f['id']}.vtt"),
+                        text_file(vtt, name),
                         role="subtitles",
                         mime="text/vtt",
                     )
                 )
             else:
-                files.append(media(data, f"{f['id']}.{kind}"))
+                files.append(media(data, name))
         if parts:
             files.insert(0, text_file("# Zoom transcript\n\n" + "\n".join(parts), "transcript.md"))
         if files:

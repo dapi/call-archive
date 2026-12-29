@@ -153,12 +153,12 @@ def main(argv=None):
         ):
             if args.checkpoint:
 
-                def inventory(start, end):
+                def inventory(start, end, remember):
                     if start < args.available_since:
                         raise RangeUnavailable
                     window = copy(args)
                     window.since, window.until = start, end
-                    yield from zoom.load(window, provider, require_complete=True)
+                    yield from zoom.load(window, provider, require_complete=True, remember=remember)
 
                 status = collect(
                     args.checkpoint,
@@ -167,7 +167,7 @@ def main(argv=None):
                     since=args.since,
                     until=args.until,
                     overlap_days=args.overlap_days,
-                    enumerate_records=inventory,
+                    enumerate_inventory=inventory,
                     submit_record=lambda item: submit(api, args, item),
                 )
                 print_status(status)

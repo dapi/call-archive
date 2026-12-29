@@ -3,7 +3,7 @@
 import hashlib
 import sqlite3
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass, replace
 from datetime import date, timedelta
 
 
@@ -77,18 +77,104 @@ def read_status(path, *, source, scope):
         return _read(db, source, scope)
 
 
-def collect(path, *, source, scope, since, until, overlap_days, enumerate_records, submit_record):
-    """Inclusive dates. Exhaust the iterator and verify every write before advancing.
+def _file_hash(native_id, name):
+    # Source names include Zoom's stable file ID and type, never the download URL.
+    # A length prefix separates the two fields even for arbitrary Unicode IDs.
+    key = native_id.encode()
+    return hashlib.sha256(len(key).to_bytes(8) + key + name.encode()).digest()
 
-    enumerate_records must raise rather than return incomplete coverage; it may
-    yield before raising. submit_record must be verified and idempotent on replay.
-    The SQLite writer lock serializes runs sharing a file; readers see the last
-    committed attempt. An interrupted process leaves the preceding state intact.
+
+def _item_keys(item):
+    native = item["native_id"]
+    # Older checkpoints may contain the original meeting-only hash.
+    yield hashlib.sha256(native.encode()).digest()
+    for f in item.get("artifacts", ()):
+        yield _file_hash(native, f["name"])
+
+
+class Pending:
+    """Durable obligations scoped to one source/account, with no raw provider data."""
+
+    def __init__(self, db, source, scope):
+        self.db = db
+        self.key = (source, scope)
+
+    def remember(self, files, *, complete=(), incomplete=()):
+        # Commit an entire page before the provider can advance or download anything.
+        with self.db:
+            # The empty name marks an incomplete file list. Replace this marker
+            # atomically with the known file identities when the list is complete.
+            self._forget(_file_hash(native, "") for native in complete)
+            self._add(_file_hash(native, name) for native, name in files)
+            self._add(_file_hash(native, "") for native in incomplete)
+
+    def remember_item(self, item):
+        with self.db:
+            self._add(_item_keys(item))
+
+    def _add(self, keys):
+        self.db.executemany(
+            "INSERT OR IGNORE INTO pending_submissions VALUES (?, ?, ?)",
+            ((*self.key, key) for key in keys),
+        )
+
+    def _forget(self, keys):
+        self.db.executemany(
+            "DELETE FROM pending_submissions WHERE source=? AND scope=? AND record_hash=?",
+            ((*self.key, key) for key in keys),
+        )
+
+    def verified(self, item):
+        with self.db:
+            self._forget(_item_keys(item))
+
+    def remaining(self):
+        return (
+            self.db.execute(
+                "SELECT 1 FROM pending_submissions WHERE source=? AND scope=? LIMIT 1", self.key
+            ).fetchone()
+            is not None
+        )
+
+
+def _save(db, status):
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            astuple(status),
+        )
+
+
+def collect(
+    path,
+    *,
+    source,
+    scope,
+    since,
+    until,
+    overlap_days,
+    submit_record,
+    enumerate_records=None,
+    enumerate_inventory=None,
+):
+    """Exhaust inclusive dates and verify every discovered attachment before advancing.
+
+    Paged sources call remember((native_id, artifact_name) pairs) as each page
+    arrives. Simple iterators register their artifacts as each item arrives.
+    submit_record must verify the entire submitted item and be safe to replay.
     """
     if not source or not scope or overlap_days < 1 or since > until:
         raise ValueError("Invalid collection bounds or identity")
-    with closing(sqlite3.connect(path, timeout=0)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    if (enumerate_records is None) == (enumerate_inventory is None):
+        raise ValueError("Supply exactly one enumerator")
+    # A separate SQLite reservation serializes collectors across short, durable
+    # commits. No state lives in the lock file. Process exit releases the lock.
+    lock_path = str(path.resolve()) + ".lock"
+    with (
+        closing(sqlite3.connect(lock_path, timeout=0)) as lock,
+        closing(sqlite3.connect(path, timeout=0)) as db,
+    ):
+        lock.execute("BEGIN IMMEDIATE")
         db.execute(SCHEMA)
         db.execute(PENDING_SCHEMA)
         previous = _read(db, source, scope)
@@ -103,36 +189,41 @@ def collect(path, *, source, scope, since, until, overlap_days, enumerate_record
             last = date.fromisoformat(checked_until)
             start = last - timedelta(days=min(overlap_days - 1, (last - since).days))
         if previous and previous.error:
-            # Reducing overlap must not drop any part of a known failed window.
             start = min(start, date.fromisoformat(previous.attempted_since))
 
-        # A complete page count on retry cannot prove that an earlier failed
-        # submission is still present. Keep only opaque identities, scoped like
-        # the checkpoint, and clear each one only after a verified submission.
-        pending = {
-            row[0]
-            for row in db.execute(
-                "SELECT record_hash FROM pending_submissions WHERE source=? AND scope=?",
-                (source, scope),
-            )
-        }
-        previous_pending = pending.copy()
+        # Keep the last checked bounds, but retain this attempt's full replay
+        # window even if the process exits without running any cleanup.
+        attempt = Status(
+            source,
+            scope,
+            str(since),
+            checked_since,
+            checked_until,
+            str(start),
+            str(until),
+            0,
+            "incomplete",
+        )
+        _save(db, attempt)
+        pending = Pending(db, source, scope)
         completed, error, phase = 0, None, "enumeration"
         try:
-            # Close suspended generators on a failed write (e.g. source files).
             with ExitStack() as stack:
-                records = iter(enumerate_records(start, until))
+                if enumerate_inventory is not None:
+                    records = iter(enumerate_inventory(start, until, pending.remember))
+                else:
+                    records = iter(enumerate_records(start, until))
                 if hasattr(records, "close"):
                     stack.callback(records.close)
                 for item in records:
+                    if enumerate_inventory is None:
+                        pending.remember_item(item)
                     phase = "submission"
-                    identity = hashlib.sha256(item["native_id"].encode()).digest()
-                    pending.add(identity)
                     submit_record(item)
-                    pending.remove(identity)
+                    pending.verified(item)
                     completed += 1
                     phase = "enumeration"
-            if pending:
+            if pending.remaining():
                 raise RangeUnavailable
         except RangeUnavailable as exc:
             error = (
@@ -143,37 +234,12 @@ def collect(path, *, source, scope, since, until, overlap_days, enumerate_record
         else:
             checked_since, checked_until = str(start), str(until)
 
-        if pending != previous_pending:
-            db.execute(
-                "DELETE FROM pending_submissions WHERE source=? AND scope=?", (source, scope)
-            )
-            db.executemany(
-                "INSERT INTO pending_submissions VALUES (?, ?, ?)",
-                ((source, scope, key) for key in pending),
-            )
-        status = Status(
-            source,
-            scope,
-            str(since),
-            checked_since,
-            checked_until,
-            str(start),
-            str(until),
-            completed,
-            error,
+        status = replace(
+            attempt,
+            checked_since=checked_since,
+            checked_until=checked_until,
+            completed=completed,
+            error=error,
         )
-        db.execute(
-            "INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                status.source,
-                status.scope,
-                status.initial_since,
-                status.checked_since,
-                status.checked_until,
-                status.attempted_since,
-                status.attempted_until,
-                status.completed,
-                status.error,
-            ),
-        )
+        _save(db, status)
         return status

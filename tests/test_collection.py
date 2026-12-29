@@ -1,5 +1,9 @@
 """Offline examples of the regular collection contract."""
 
+import hashlib
+import sqlite3
+import subprocess
+import sys
 from datetime import date, timedelta
 
 import httpx
@@ -201,7 +205,13 @@ def test_interrupt_preserves_previous_checkpoint(tmp_path):
     inventory.rows.append((20, "after-outage"))
     with pytest.raises(KeyboardInterrupt):
         run(day(21), interrupted)
-    assert read_status(state, source="sample", scope="one") == before
+    after = read_status(state, source="sample", scope="one")
+    assert (after.checked_since, after.checked_until) == (
+        before.checked_since,
+        before.checked_until,
+    )
+    assert after.error == "incomplete"
+    assert (after.attempted_since, after.attempted_until) == (str(day(3)), str(day(21)))
     delivered = []
     assert run(day(22), lambda item: delivered.append(item["native_id"])).checked_until == str(
         day(22)
@@ -251,3 +261,77 @@ def test_failed_submissions_must_reappear_and_verify_before_advancing(tmp_path):
     assert restored.error is None and restored.checked_until == str(day(24))
     assert b"missing-one" not in state.read_bytes()
     assert b"missing-two" not in state.read_bytes()
+
+
+def test_discovery_survives_process_exit_and_excludes_other_writers(tmp_path):
+    state = tmp_path / "collection.sqlite"
+    # Exit in the middle of enumeration without running finally or context managers.
+    child = """
+import os, sys
+from datetime import date
+from pathlib import Path
+from loaders.collection import collect
+
+def inventory(start, end, remember):
+    remember([("a", "one.m4a"), ("a", "two.m4a")])
+    os._exit(17)
+
+collect(Path(sys.argv[1]), source="zoom", scope="demo", since=date(2026, 3, 1),
+        until=date(2026, 3, 21), overlap_days=14, enumerate_inventory=inventory,
+        submit_record=lambda item: None)
+"""
+    result = subprocess.run([sys.executable, "-c", child, str(state)], check=False, timeout=20)
+    assert result.returncode == 17
+    assert read_status(state, source="zoom", scope="demo").error == "incomplete"
+
+    def run(inventory):
+        return collect(
+            state,
+            source="zoom",
+            scope="demo",
+            since=day(1),
+            until=day(22),
+            overlap_days=1,
+            enumerate_inventory=inventory,
+            submit_record=lambda item: None,
+        )
+
+    def recovery(start, end, remember):
+        assert start == day(1)
+        remember([("a", "one.m4a")])
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            run(lambda *_: [])
+        assert read_status(state, source="zoom", scope="demo").checked_until is None
+        yield {"native_id": "a", "artifacts": [{"name": "one.m4a"}]}
+
+    assert run(recovery).error == "range_unavailable"
+    # The first file was verified in the previous run. Only the second is outstanding.
+    restored = run(lambda *_: [{"native_id": "a", "artifacts": [{"name": "two.m4a"}]}])
+    assert restored.error is None and restored.checked_until == str(day(22))
+
+
+def test_previous_meeting_only_hash_stays_pending_until_verified(tmp_path):
+    state = tmp_path / "old.sqlite"
+    inventory = Inventory()
+
+    def run(end):
+        return collect(
+            state,
+            source="zoom",
+            scope="demo",
+            since=day(1),
+            until=day(end),
+            overlap_days=2,
+            enumerate_records=inventory,
+            submit_record=lambda item: None,
+        )
+
+    run(3)
+    with sqlite3.connect(state) as db:
+        db.execute(
+            "INSERT INTO pending_submissions VALUES ('zoom','demo',?)",
+            (hashlib.sha256(b"unverified").digest(),),
+        )
+    assert run(4).error == "range_unavailable"
+    inventory.rows.append((4, "unverified"))
+    assert run(5).checked_until == str(day(5))
