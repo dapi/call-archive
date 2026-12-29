@@ -27,6 +27,7 @@ def serve(args):
 
     activity = {"upload": 0, "index": 0, "asr": 0}
     lock = threading.Lock()
+    mixed = threading.Event()
     vector = json.dumps([1.0] + [0.0] * 1023)
 
     def delay(kind, seconds):
@@ -40,12 +41,12 @@ def serve(args):
 
     def upload(stream, sha, size):
         assert media.checksum(stream) == (sha, size)
-        delay("upload", args.upload_delay)
+        delay("upload", args.upload_delay if size > 1 else 0)
         return {"uri": f"s3://synthetic/sources/{sha}", "version_id": "1"}
 
     def embed(texts, task):
         if task == "passage":
-            delay("index", args.index_delay)
+            delay("index", args.mixed_index_delay if mixed.is_set() else args.index_delay)
         else:
             time.sleep(0.01)
         return [vector] * len(texts)
@@ -57,6 +58,10 @@ def serve(args):
     media.upload = upload
     search.embed = embed
     asr.transcribe = transcribe
+
+    @api.app.post("/benchmark-mixed")
+    async def start_mixed():
+        mixed.set()
 
     @api.app.get("/benchmark-metrics")
     async def metrics():
@@ -193,6 +198,10 @@ def benchmark(args, dsn):
                     "pool_busy_peak": max(s["busy"] for s in samples),
                     "pool_capacity": samples[0]["pool_max"],
                     "pool_waiting_peak": max(s["waiting"] for s in samples),
+                    "parallel_uploads_peak": max(s["upload"] for s in samples),
+                    "two_uploads_with_index_asr_samples": sum(
+                        bool(s["upload"] >= 2 and s["asr"] and s["index"]) for s in samples
+                    ),
                     "all_three_active_samples": sum(
                         bool(s["upload"] and s["asr"] and s["index"]) for s in samples
                     ),
@@ -205,6 +214,7 @@ def benchmark(args, dsn):
             idle = phase()
             # Buffered client payload is in this driver process, not the measured API RSS.
             binary = base64.b64encode(bytes(args.media_mib * 1024**2)).decode()
+            client.post("/benchmark-mixed").raise_for_status()
             seed = ingest("asr-seed", "AA==")
             queue("asr-seed-job", seed)
             wait_for(lambda: client.get("/benchmark-metrics").json()["asr"])
@@ -215,9 +225,9 @@ def benchmark(args, dsn):
                     queue("asr-" + key, ingest(key, binary))
 
             mixed = phase(mixed_worker)
+            print(json.dumps({"idle": idle, "mixed": mixed}, indent=2))
             if not mixed["all_three_active_samples"]:
                 raise RuntimeError("No overlap sampled; increase the synthetic delay or workload")
-            print(json.dumps({"idle": idle, "mixed": mixed}, indent=2))
     finally:
         server.terminate()
         try:
@@ -241,8 +251,11 @@ def main():
         parser.add_argument("--" + name, type=int, default=default)
     for name, default in (("upload-delay", 0.35), ("index-delay", 0.25), ("asr-delay", 8.0)):
         parser.add_argument("--" + name, type=float, default=default)
+    parser.add_argument("--mixed-index-delay", type=float, help="Override index delay after warmup")
     parser.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.mixed_index_delay is None:
+        args.mixed_index_delay = args.index_delay
     if args.serve:
         serve(args)
         return
