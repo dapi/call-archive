@@ -238,8 +238,8 @@ def add_artifact(db, call_id, name, role, mime, prepared):
     if role in {"transcript", "subtitles"} and text:
         with db.cursor() as cur:
             cur.executemany(
-                """INSERT INTO chunks(artifact_id,offset_chars,start_line,end_line,passage)
-                VALUES (%s,%s,%s,%s,%s)""",
+                """INSERT INTO chunks(artifact_id,offset_chars,start_line,end_line,passage,citation_v2)
+                VALUES (%s,%s,%s,%s,%s,true)""",
                 ((row["id"], *part) for part in segments(text)),
             )
     return row["id"], True

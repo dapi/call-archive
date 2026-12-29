@@ -57,6 +57,30 @@ def test_search_citation_and_preexisting_urls(clients, monkeypatch, sep):
         )
 
 
+@pytest.mark.parametrize("tail", ["\n\n", "\r\n\n", "\n\n\n"])
+def test_preexisting_search_url_keeps_trailing_lf(clients, tail):
+    text = "marker" + tail + "next line"
+    call = ingest(clients, text)
+    hit = hit_for(clients, "marker")
+    uri = f"archive://{call}/{hit['version']}#L1-L1"
+    assert read(clients, uri, length=6)["next_offset"] == 6
+    assert read(clients, uri, offset=6)["text"] == tail
+    assert read(clients, call, end_line=1)["text"] == "marker" + tail.split("\n")[0] + "\n"
+
+
+def test_search_uses_stored_coordinates_for_new_chunks(clients, monkeypatch):
+    ingest(clients, "Start\r\nStored marker\u2028End")
+
+    def unexpected_parse(_):
+        pytest.fail("search parsed the full text of a chunk with stored v2 coordinates")
+
+    monkeypatch.setattr(search, "line_ends", unexpected_parse)
+    hit = hit_for(clients, "Stored marker")
+    assert (hit["start_line"], hit["end_line"]) == (1, 3)
+    assert "legacy_content" not in hit and "citation_v2" not in hit
+    assert read(clients, hit["uri"])["text"] == hit["passage"]
+
+
 def test_citations_at_chunk_boundaries_and_after_reindex(clients):
     # First chunk ends at the last LF within its budget, on a blank line.
     # The overlapping second chunk starts inside a line and ends inside another.
@@ -97,25 +121,29 @@ def test_citations_at_chunk_boundaries_and_after_reindex(clients):
     with app.state.pool.connection() as db:
         db.execute(
             "UPDATE chunks SET start_line=CASE WHEN offset_chars=0 THEN 1 ELSE 2 END, "
-            "end_line=CASE WHEN offset_chars=0 THEN 2 ELSE 4 END WHERE artifact_id=%s",
+            "end_line=CASE WHEN offset_chars=0 THEN 2 ELSE 4 END, citation_v2=false "
+            "WHERE artifact_id=%s",
             (version,),
         )
     issued = check()
-    old_uri = f"archive://{call}/{version}#L2-L4"
-    old_quote = read(clients, old_uri)
+    old_early = f"archive://{call}/{version}#L1-L2"
+    old_late = f"archive://{call}/{version}#L2-L4"
+    assert read(clients, old_early)["text"] == hit_for(clients, "earlymarker")["passage"]
+    old_quote = read(clients, old_late)
     assert hit_for(clients, "latemarker")["passage"] in old_quote["text"]
     with app.state.pool.connection() as db:
         db.execute("DELETE FROM chunks WHERE artifact_id=%s", (version,))
         with db.cursor() as cur:
             cur.executemany(
-                "INSERT INTO chunks(artifact_id,offset_chars,start_line,end_line,passage) "
-                "VALUES (%s,%s,%s,%s,%s)",
+                "INSERT INTO chunks(artifact_id,offset_chars,start_line,end_line,passage,citation_v2) "
+                "VALUES (%s,%s,%s,%s,%s,true)",
                 [(version, *part) for part in search.segments(text)],
             )
         db.execute("DELETE FROM term_windows WHERE artifact_id=%s", (version,))
         assert search.index_terms(db) == 1
     assert check() == issued
-    assert read(clients, old_uri) == old_quote
+    assert read(clients, old_early)["text"] == hit_for(clients, "earlymarker")["passage"]
+    assert read(clients, old_late) == old_quote
     assert clients(1, original).content == text.encode()
 
 

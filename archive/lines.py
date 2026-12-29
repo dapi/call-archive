@@ -23,4 +23,10 @@ def read_lines(text, first, last, *, lf_only=False):
         return ""
     start = ends[first - 2] if first > 1 else 0
     end = ends[last - 1] if last is not None and last <= len(ends) else len(text)
+    if lf_only:
+        # The old indexer discarded every trailing LF when computing the end
+        # line. The URL cannot say how many were in the chunk; retain the full
+        # adjacent LF run, but never include text from the next line.
+        while end < len(text) and text[end] == "\n":
+            end += 1
     return text[start:end]
