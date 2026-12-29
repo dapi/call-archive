@@ -38,7 +38,9 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
     state = tmp_path / "state.sqlite"
     requests = []
     imports = []
-    artifacts = []
+    cards = {}
+    operations = {}
+    fail_page = True
 
     def handler(request):
         requests.append(request.url)
@@ -46,6 +48,8 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
             assert request.url.params["from"] == request.url.params["to"] == str(day)
             page = {"total_records": 11, "meetings": []}
             second = "next_page_token" in request.url.params
+            if second and fail_page:
+                return httpx.Response(503, text="private provider details")
             if not second:
                 page["next_page_token"] = "page-two"
             for index in range(10, 11) if second else range(10):
@@ -69,20 +73,25 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
         assert request.url.host == "archive.example"
         data = json.loads(request.content)
         if request.url.path.endswith("/import_call"):
-            imports.append(data["native_id"])
-            artifact = data["artifacts"][0]
-            artifacts[:] = [
-                {
-                    "name": artifact["name"],
-                    "role": "audio",
-                    "id": "synthetic-file",
-                    "sha256": hashlib.sha256(b"synthetic media").hexdigest(),
-                }
-            ]
-            return httpx.Response(200, json={"call_id": data["native_id"]})
+            native_id, operation_id = data["native_id"], data["operation_id"]
+            imports.append(native_id)
+            if operation_id not in operations:
+                assert native_id not in cards, "replay changed the operation ID"
+                operations[operation_id] = native_id
+                artifact = data["artifacts"][0]
+                cards[native_id] = [
+                    {
+                        "name": artifact["name"],
+                        "role": "audio",
+                        "id": "synthetic-file",
+                        "sha256": hashlib.sha256(b"synthetic media").hexdigest(),
+                    }
+                ]
+            assert operations[operation_id] == native_id
+            return httpx.Response(200, json={"call_id": native_id})
         assert request.url.path.endswith("/get_call")
         assert data["key"] == imports[-1]
-        return httpx.Response(200, json={"artifacts": artifacts})
+        return httpx.Response(200, json={"artifacts": cards[data["key"]]})
 
     client = httpx.Client
     monkeypatch.setattr(
@@ -103,9 +112,22 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
         str(day),
     ]
     status = ["collection-status", str(state), "zoom", "--scope", "demo"]
+    assert main(regular + ["--available-since", str(day)]) == 1
+    failure = capsys.readouterr()
+    assert "private provider details" not in failure.out + failure.err
+    failed = json.loads(failure.out)
+    assert failed["checked_until"] is None
+    assert failed["completed"] == 10 and failed["error"] == "enumeration:HTTPStatusError"
+    assert main(status) == 1
+    assert json.loads(capsys.readouterr().out) == failed
+
+    fail_page = False
     assert main(regular + ["--available-since", str(day)]) == 0
-    assert imports == [f"synthetic-{i}" for i in range(11)]
-    assert json.loads(capsys.readouterr().out)["checked_until"] == str(day)
+    replayed = [f"synthetic-{i}" for i in range(11)]
+    assert imports == replayed[:10] + replayed
+    assert set(cards) == set(replayed) and len(operations) == 11
+    successful = json.loads(capsys.readouterr().out)
+    assert successful["checked_until"] == str(day) and successful["error"] is None
 
     requests.clear()
     assert main(regular + ["--available-since", str(today)]) == 1
@@ -122,6 +144,7 @@ def test_zoom_regular_cli_pages_then_reports_blocked_range(tmp_path, monkeypatch
     "page",
     [
         {"meetings": [], "total_records": 1},
+        {"meetings": [{"uuid": "one"}], "total_records": 0, "next_page_token": "two"},
         {"meetings": [], "from": "2026-03-02"},
         {"meetings": [{"uuid": "same"}, {"uuid": "same"}]},
     ],
@@ -130,6 +153,20 @@ def test_zoom_rejects_signals_of_incomplete_enumeration(page):
     day = date(2026, 3, 1)
     with pytest.raises(zoom.RangeUnavailable):
         list(zoom.iter_recordings(lambda _: page, day, day, require_complete=True))
+
+
+def test_zoom_rejects_token_cycle_before_publishing_that_page():
+    day = date(2026, 3, 1)
+    pages = iter(
+        [
+            {"meetings": [{"uuid": "first"}], "next_page_token": "same"},
+            {"meetings": [{"uuid": "unverified"}], "next_page_token": "same"},
+        ]
+    )
+    records = zoom.iter_recordings(lambda _: next(pages), day, day, require_complete=True)
+    assert next(records)["uuid"] == "first"
+    with pytest.raises(zoom.RangeUnavailable):
+        next(records)
 
 
 def test_zoom_splits_long_range_without_gaps():

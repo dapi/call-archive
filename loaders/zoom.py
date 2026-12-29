@@ -57,6 +57,8 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False):
                     raise RangeUnavailable
                 if token is not None and not isinstance(token, str):
                     raise TypeError("Invalid Zoom page token")
+                if token and token in seen:
+                    raise RangeUnavailable
                 if "total_records" in page:
                     total = page["total_records"]
                     if type(total) is not int or total < 0 or expected not in (None, total):
@@ -67,7 +69,9 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False):
                     if not isinstance(identity, str) or not identity or identity in identities:
                         raise RangeUnavailable
                     identities.add(identity)
-                if not token and expected is not None and len(identities) != expected:
+                if expected is not None and (
+                    len(identities) > expected or (not token and len(identities) != expected)
+                ):
                     raise RangeUnavailable
             yield from page["meetings"]
             if not token:
