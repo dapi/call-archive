@@ -38,8 +38,18 @@ def parse(argv=None):
         )
         identity.add_argument("--scope", help="Стабильный псевдоним аккаунта")
         sub.add_argument("--project", action="append", default=[])
-        sub.add_argument(
-            "--stream", action="store_true", help="Передавать медиа частями через PUT /v1/uploads"
+        transport = sub.add_mutually_exclusive_group()
+        transport.add_argument(
+            "--stream",
+            action="store_true",
+            default=True,
+            help="Передавать медиа частями через PUT /v1/uploads (по умолчанию)",
+        )
+        transport.add_argument(
+            "--base64",
+            dest="stream",
+            action="store_false",
+            help="Передавать медиа в JSON через import_call для совместимости со старым сервером",
         )
         sub.add_argument("--apply", action="store_true", help="Записать в архив")
         sub.add_argument("--asr", action="store_true", help="Запросить ASR для записи без текста")
@@ -104,6 +114,12 @@ def main(argv=None):
         reason = type(error).__name__
         if isinstance(error, httpx.HTTPStatusError):
             reason += f" HTTP {error.response.status_code}"
+            if (
+                error.request.method == "PUT"
+                and error.request.url.path == "/v1/uploads"
+                and error.response.status_code in (404, 405)
+            ):
+                reason += ". Для сервера без потоковой загрузки укажите --base64"
         print(f"{args.source}: {reason}, completed={count}", file=sys.stderr)
         return 1
     print(args.source, "verified" if args.apply else "preview", count)

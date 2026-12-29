@@ -46,8 +46,8 @@ with (
     ]
     subprocess.run(command, check=True, timeout=30)
     assert call("list_calls", source="local")["total"] == 0
-    for _ in range(2):
-        subprocess.run([*command, "--apply"], check=True, timeout=30)
+    for flags in ([], ["--stream"], ["--base64"]):
+        subprocess.run([*command, *flags, "--apply"], check=True, timeout=30)
     assert call("list_calls", source="local")["total"] == 1
     (hit,) = call("search_calls", source="local", query="репетиция")["results"]
     assert call("read_transcript", key=hit["uri"])["text"] == note.read_text()

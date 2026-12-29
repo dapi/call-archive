@@ -66,8 +66,9 @@ def test_zoom_oauth_pages_and_cdn(monkeypatch):
         return httpx.Response(200, json={"meetings": [meeting]})
 
     with httpx.Client(transport=httpx.MockTransport(reply)) as client:
-        (item,) = zoom.load(options("zoom", *WINDOW, "--media"), client)
-        for streamed in zoom.load(options("zoom", *WINDOW, "--media", "--stream"), client):
+        (item,) = zoom.load(options("zoom", *WINDOW, "--media", "--base64"), client)
+        assert "base64_data" in item["artifacts"][2]
+        for streamed in zoom.load(options("zoom", *WINDOW, "--media"), client):
             path = streamed["artifacts"][2]["_source"]
             assert path.read_bytes() == b"audio"
         assert not path.exists()
@@ -121,8 +122,9 @@ def test_mymeet_report_and_media(monkeypatch):
         )
 
     with httpx.Client(transport=httpx.MockTransport(reply)) as client:
-        (item,) = mymeet.load(options("mymeet", "--media"), client)
-        for streamed in mymeet.load(options("mymeet", "--media", "--stream"), client):
+        (item,) = mymeet.load(options("mymeet", "--media", "--base64"), client)
+        assert "base64_data" in item["artifacts"][1]
+        for streamed in mymeet.load(options("mymeet", "--media"), client):
             path = streamed["artifacts"][1]["_source"]
             assert path.read_bytes() == b"movie"
         assert not path.exists()
@@ -161,9 +163,10 @@ def test_telegram_only_supported_media(monkeypatch):
         out.write_bytes(b"fixture")
 
     monkeypatch.setattr(telegram, "run", invoke)
-    items = list(telegram.load(options("telegram"), None))
+    items = list(telegram.load(options("telegram", "--base64"), None))
+    assert all("base64_data" in i["artifacts"][0] for i in items)
     assert [i["artifacts"][0]["role"] for i in items] == ["audio", "video"]
-    for streamed in telegram.load(options("telegram", "--stream"), None):
+    for streamed in telegram.load(options("telegram"), None):
         assert streamed["artifacts"][0]["_source"].read_bytes() == b"fixture"
     assert all(not path.exists() for path in downloads)
 
@@ -180,6 +183,7 @@ def test_voice_memos_read_only(tmp_path):
     raw = path.read_bytes()
     (tmp_path / "memo.m4a").write_bytes(b"audio")
     (item,) = voice_memos.load(options("voice-memos", tmp_path), None)
+    assert item["artifacts"][0]["_source"] == tmp_path / "memo.m4a"
     assert item["recorded_at"] == "2001-01-01T00:00:01+00:00"
     assert item["native_id"] == "a" and path.read_bytes() == raw
 
@@ -190,6 +194,7 @@ def test_youtube_offline_export(tmp_path):
     (tmp_path / "video.mp4").write_bytes(b"video")
     (item,) = youtube.load(options("youtube", tmp_path, "--media"), None)
     assert [f["role"] for f in item["artifacts"]] == ["subtitles", "video"]
+    assert item["artifacts"][1]["_source"] == tmp_path / "video.mp4"
 
 
 def test_preview_is_offline_and_private(monkeypatch, tmp_path, capsys):
@@ -332,7 +337,8 @@ def test_shared_krisp_retry_and_fallback(monkeypatch):
     assert krisp.extract_transcript(krisp.get_documents(["demo"])["demo"]) == "## Transcript\n123\n"
 
 
-def test_streaming_loader_does_not_buffer_or_send_paths(tmp_path, monkeypatch):
+@pytest.mark.parametrize("flags", [[], ["--stream"]])
+def test_streaming_loader_does_not_buffer_or_send_paths(tmp_path, monkeypatch, flags):
     import hashlib
     from uuid import uuid4
 
@@ -341,7 +347,7 @@ def test_streaming_loader_does_not_buffer_or_send_paths(tmp_path, monkeypatch):
     path.write_bytes(body)
     args = options(
         "local",
-        "--stream",
+        *flags,
         "--id",
         "recording",
         "--file",
@@ -384,3 +390,97 @@ def test_streaming_loader_does_not_buffer_or_send_paths(tmp_path, monkeypatch):
     for _ in range(2):
         assert submit(API(), args, item) == "verified"
     assert len(set(operations)) == 1
+
+
+def test_explicit_base64_uses_legacy_request(tmp_path):
+    import hashlib
+
+    path = tmp_path / "old.wav"
+    path.write_bytes(b"audio")
+    args = options(
+        "local",
+        "--id",
+        "1",
+        "--title",
+        "Test",
+        "--recorded-at",
+        STAMP,
+        "--file",
+        path,
+        "--base64",
+        "--apply",
+    )
+    calls = []
+
+    def reply(request):
+        assert request.method == "POST"
+        calls.append(request.url.path)
+        if request.url.path == "/v1/import_call":
+            assert json.loads(request.content)["artifacts"] == [
+                {
+                    "role": "audio",
+                    "name": "recording.wav",
+                    "mime": "audio/wav",
+                    "base64_data": "YXVkaW8=",
+                }
+            ]
+            return httpx.Response(200, json={"call_id": "call"})
+        return httpx.Response(
+            200,
+            json={
+                "artifacts": [
+                    {
+                        "role": "audio",
+                        "name": "recording.wav",
+                        "id": "media",
+                        "sha256": hashlib.sha256(b"audio").hexdigest(),
+                    }
+                ]
+            },
+        )
+
+    with httpx.Client(
+        base_url="https://archive.example.org/v1/", transport=httpx.MockTransport(reply)
+    ) as client:
+        assert submit(client, args, next(local.load(args, None))) == "verified"
+    assert calls == ["/v1/import_call", "/v1/get_call"]
+    with pytest.raises(SystemExit):
+        options("telegram", "--stream", "--base64")
+
+
+@pytest.mark.parametrize("status", [404, 405, 413, 429, 503])
+def test_stream_error_never_retries_as_base64(tmp_path, monkeypatch, capsys, status):
+    path = tmp_path / "private.wav"
+    path.write_bytes(b"audio")
+    monkeypatch.setenv("CALL_ARCHIVE_TOKEN", "synthetic")
+    monkeypatch.setenv("CALL_ARCHIVE_URL", "https://archive.example.org")
+    calls = []
+
+    def reject(self, request, **kwargs):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(status, request=request, text="private error")
+
+    monkeypatch.setattr(httpx.Client, "send", reject)
+    assert (
+        main(
+            [
+                "local",
+                "--id",
+                "1",
+                "--scope",
+                "demo",
+                "--title",
+                "Test",
+                "--recorded-at",
+                STAMP,
+                "--file",
+                str(path),
+                "--apply",
+            ]
+        )
+        == 1
+    )
+    assert calls == [("PUT", "/v1/uploads")]
+    error = capsys.readouterr().err
+    assert ("--base64" in error) == (status in (404, 405))
+    assert str(status) in error and "private" not in error
