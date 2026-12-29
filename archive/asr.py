@@ -73,8 +73,25 @@ def transcribe(row):
         return "\n".join(parts).strip()
 
 
+def status(db):
+    counts = db.execute("""SELECT
+        count(*) FILTER (WHERE state='pending' AND attempts=0) AS pending,
+        count(*) FILTER (WHERE state='running' AND retry_at>now()) AS running,
+        count(*) FILTER (WHERE state='pending' AND attempts>0 OR
+            state='running' AND retry_at<=now() AND attempts<3) AS retry,
+        count(*) FILTER (WHERE state='failed' OR
+            state='running' AND retry_at<=now() AND attempts>=3) AS failed,
+        floor(extract(epoch FROM now()-min(created_at) FILTER (
+            WHERE state='pending' OR state='running' AND retry_at<=now() AND attempts<3
+        )))::bigint AS oldest_waiting_seconds
+        FROM asr_jobs WHERE state IN ('pending','running','failed')""").fetchone()
+    return {"enabled": store.asr_enabled(), **counts}
+
+
 def process(pool):
     with pool.connection() as db:
+        db.execute("""UPDATE asr_jobs SET state='failed',lease=NULL
+            WHERE state='running' AND retry_at<=now() AND attempts>=3""")
         job = db.execute("""UPDATE asr_jobs SET lease=gen_random_uuid(),state='running',
             attempts=attempts+1,retry_at=now()+interval '3 hours'
             WHERE id=(SELECT id FROM asr_jobs WHERE state IN ('running','pending')
@@ -89,7 +106,7 @@ def process(pool):
         with pool.connection() as db:
             db.execute(
                 """UPDATE asr_jobs SET state=CASE WHEN attempts>=3 THEN 'failed'
-                ELSE 'pending' END,retry_at=now()+interval '1 minute'
+                ELSE 'pending' END,retry_at=now()+interval '1 minute',lease=NULL
                 WHERE id=%s AND lease=%s""",
                 (job["id"], job["lease"]),
             )

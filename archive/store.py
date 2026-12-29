@@ -348,7 +348,7 @@ def ingest(db, user, req):
             (preferred, Jsonb(derived), int(not created), c["id"]),
         ).fetchone()
         event(db, c, user, {"imported": added, **({"derived": derived} if changed else {})})
-    return {"call_id": str(c["id"]), "revision": c["revision"], "added": added}
+    return {"call_id": str(c["id"]), "revision": c["revision"], "added": added, "state": "done"}
 
 
 def operation(db, user, req, action):
@@ -367,7 +367,8 @@ def operation(db, user, req, action):
         get(db, user, row["call_id"])
         if row["fingerprint"] != fingerprint:
             raise HTTPException(409, "Ключ использован с другими данными")
-        return row["result"]
+        result = row["result"]
+        return result if "job" in result else {"state": "done", **result}
     result = action(db, user, req)
     db.execute(
         "UPDATE operations SET call_id=%s,result=%s WHERE actor=%s AND operation_id=%s",
@@ -385,13 +386,18 @@ def status(db, user, req):
         raise HTTPException(404, "Операция не найдена")
     get(db, user, row["call_id"])
     result = row["result"]
-    if "job" in result:
-        result.update(
-            db.execute(
-                "SELECT state,attempts FROM asr_jobs WHERE id=%s", (result["job"],)
-            ).fetchone()
-        )
-    return result
+    if "job" not in result:
+        return {"state": "done", **result}
+    job = db.execute(
+        """SELECT attempts, CASE
+        WHEN state='pending' AND attempts>0 THEN 'retry'
+        WHEN state='running' AND retry_at<=now() THEN CASE
+            WHEN attempts>=3 THEN 'failed' ELSE 'retry' END
+        ELSE state END AS state
+        FROM asr_jobs WHERE id=%s""",
+        (result["job"],),
+    ).fetchone()
+    return {**result, **job, "asr_enabled": asr_enabled()}
 
 
 def edit(db, user, req):
@@ -486,7 +492,13 @@ def merge(db, user, req):
     return {"meeting_id": target, "records": len(rows)}
 
 
+def asr_enabled():
+    return bool(os.getenv("ASR_URL", "").strip())
+
+
 def queue_asr(db, user, req):
+    if not asr_enabled():
+        raise HTTPException(503, {"code": "asr_disabled", "message": "Распознавание отключено"})
     row = media_for(db, user, req.key, req.media_id)
     if row["role"] not in ("audio", "video"):
         raise HTTPException(422, "Нужно аудио или видео")

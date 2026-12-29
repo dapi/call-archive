@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import json
 import logging
@@ -17,6 +18,7 @@ from pydantic import ValidationError
 
 from . import asr, media, search, store
 from .models import TOOLS, Identity
+from .request_limits import RequestLimits
 
 log = logging.getLogger(__name__)
 
@@ -32,8 +34,17 @@ def background(pool, stop, process):
             stop.wait(15)
 
 
+def positive_setting(name, default):
+    value = int(os.getenv(name, default))
+    if value < 1:
+        raise ValueError(f"{name} must be positive")
+    return value
+
+
 @asynccontextmanager
 async def lifespan(app):
+    app.state.max_request_bytes = positive_setting("MAX_REQUEST_BYTES", 192 * 1024**2)
+    app.state.import_slots = asyncio.Semaphore(positive_setting("IMPORT_CONCURRENCY", 2))
     identities = [Identity.model_validate(x) for x in json.loads(os.environ["IDENTITIES"])]
     if not identities or len({u.token for u in identities}) != len(identities):
         raise RuntimeError("Missing or duplicate credentials")
@@ -50,8 +61,6 @@ async def lifespan(app):
             db.execute("SELECT pg_advisory_xact_lock(967115)")
             db.execute(Path(__file__).with_name("schema.sql").read_text())
         app.state.pool = pool
-        if os.getenv("ASR_URL"):
-            threading.Thread(target=asr.worker, args=(pool, stop), daemon=True).start()
         workers = [search.index_terms]
         if os.getenv("JINA_URL"):
             workers.append(search.index_batch)
@@ -59,6 +68,8 @@ async def lifespan(app):
             threading.Thread(target=background, args=(pool, stop, process), daemon=True)
             for process in workers
         ]
+        if store.asr_enabled():
+            threads.append(threading.Thread(target=asr.worker, args=(pool, stop), daemon=True))
         for worker in threads:
             worker.start()
         try:
@@ -93,6 +104,9 @@ async def private(request, call_next):
     response.headers["Cache-Control"] = "private, no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
+
+
+app.add_middleware(RequestLimits)
 
 
 @app.get("/ready")
@@ -190,6 +204,11 @@ def execute(operation: str, payload: dict, user: Annotated[Identity, Depends(aut
                     (c["id"],),
                 ).fetchall()
             }
+    if operation == "asr_status":
+        if not user.personal or "asr" not in user.permissions:
+            raise HTTPException(403, "Недостаточно прав")
+        with app.state.pool.connection() as db:
+            return asr.status(db)
     if operation == "index_status" and user.personal:
         with app.state.pool.connection() as db:
             return db.execute("""SELECT count(*) AS total,

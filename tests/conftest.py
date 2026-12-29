@@ -21,6 +21,8 @@ def clients(monkeypatch):
         db.execute(Path("archive/schema.sql").read_text())
         db.execute("TRUNCATE meetings,operations,asr_jobs CASCADE")
     monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.delenv("MAX_REQUEST_BYTES", raising=False)
+    monkeypatch.delenv("IMPORT_CONCURRENCY", raising=False)
     users = [
         {
             "actor": name,

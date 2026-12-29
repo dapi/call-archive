@@ -248,6 +248,7 @@ def test_reject_unknown_redirect():
 
 
 def test_asr_replay_reuses_job(clients, monkeypatch):
+    monkeypatch.setenv("ASR_URL", "synthetic")
     monkeypatch.setattr("archive.media.upload", lambda stream, sha, size: {"key": sha})
     jobs = []
 
