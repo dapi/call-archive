@@ -52,7 +52,7 @@ def _started(row):
         return None
 
 
-def _observe_page(rows, inventory, start, until, matches, total, on_page):
+def _observe_page(rows, inventory, start, until, matches, total, on_page, *, has_more):
     # Zoom's envelope can be correct while one of its rows belongs to the
     # next interval. It cannot stand in for a meeting in the current one.
     observed = []
@@ -76,7 +76,12 @@ def _observe_page(rows, inventory, start, until, matches, total, on_page):
             new_ids.add(native)
     # Keep only evidence for our dates when the response covers another range.
     reported = total if matches else None
-    minimum = max(reported or 0, len(inventory) + len(new_ids) + unknown)
+    # A continuation token promises at least one more meeting, even when
+    # the total is only returned on a later page that we may never receive.
+    observed_count = len(inventory) + len(new_ids) + unknown
+    minimum = max(reported or 0, observed_count)
+    if matches and reported is None and has_more:
+        minimum += 1
     on_page(
         observed,
         window=(start, until),
@@ -109,7 +114,16 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False, on_page=N
                 total = page.get("total_records")
                 reported = total if matches and type(total) is int and 0 <= total < 2**63 else None
                 if on_page is not None:
-                    _observe_page(rows, inventory, start, until, matches, reported, on_page)
+                    _observe_page(
+                        rows,
+                        inventory,
+                        start,
+                        until,
+                        matches,
+                        reported,
+                        on_page,
+                        has_more=isinstance(token, str) and bool(token),
+                    )
                 if not matches or not isinstance(rows, list):
                     raise RangeUnavailable
                 if token is not None and not isinstance(token, str):
@@ -127,7 +141,9 @@ def iter_recordings(fetch_page, start, end, *, require_complete=False, on_page=N
                     inventory[identity] = meeting
                 if expected is not None and len(inventory) > expected:
                     raise RangeUnavailable
-                if not token and (expected is None or len(inventory) != expected):
+                if not token and (
+                    expected is None or len(inventory) != expected or (seen and not rows)
+                ):
                     raise RangeUnavailable
             else:
                 if not isinstance(rows, list):
@@ -149,11 +165,14 @@ def _selected_name(f, include_media):
     if not isinstance(f, dict):
         raise RangeUnavailable
     kind = f.get("file_type", "")
-    if not isinstance(kind, str):
-        raise RangeUnavailable
     speech = f.get("recording_type") == "audio_transcript"
-    if not (speech or include_media and kind.lower() in ("m4a", "mp4")):
-        return None
+    # Zoom can identify a transcript by recording_type alone, even when
+    # file_type is explicitly null. Its ID still needs verification.
+    if not speech:
+        if not isinstance(kind, str):
+            raise RangeUnavailable
+        if not include_media or kind.lower() not in ("m4a", "mp4"):
+            return None
     ident = f.get("id")
     if not _identifier(ident):
         raise RangeUnavailable
@@ -206,25 +225,26 @@ def _file_minimum(meeting):
 
 
 def blank_id_repairs(entries):
-    """Accept only exact operator-supplied legacy names with whitespace-only IDs."""
+    """Require exact operator-supplied names for blank or padded legacy IDs."""
     if not isinstance(entries, list) or not entries:
         raise ValueError("Expected a nonempty list")
     repairs = {}
     seen = set()
     for entry in entries:
         native, old, new = entry["uuid"], entry["old_name"], entry["id"]
-        if (
-            not _identifier(native)
-            or not _identifier(new)
-            or not re.fullmatch(r"(?:\s+\.(?:m4a|mp4)|subtitles-\s+\.vtt)", old)
-        ):
+        if not _identifier(native) or not _identifier(new) or not isinstance(old, str):
             raise ValueError("Invalid Zoom replacement")
-        if (native, new) in repairs or (native, old) in seen:
+        match = re.fullmatch(r"([^\0]+)\.(?:m4a|mp4)|subtitles-([^\0]+)\.vtt", old)
+        if not match:
+            raise ValueError("Invalid Zoom replacement")
+        legacy_id = match[1] or match[2]
+        if legacy_id == legacy_id.strip():
+            raise ValueError("Expected whitespace around a legacy Zoom ID")
+        if (native, new) in repairs or (native, legacy_id) in seen:
             raise ValueError("Ambiguous Zoom replacement")
-        seen.add((native, old))
+        seen.add((native, legacy_id))
         # A duplicate ID was stored as a type-independent NUL marker.
-        blank = old.removeprefix("subtitles-").rsplit(".", 1)[0]
-        repairs[native, new] = (old, "\0" + blank)
+        repairs[native, new] = (old, "\0" + legacy_id)
     return repairs
 
 

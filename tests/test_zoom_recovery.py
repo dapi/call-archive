@@ -311,6 +311,10 @@ def replay(tmp_path, monkeypatch):
                     return httpx.Response(page)
                 return httpx.Response(200, json=page)
             assert request.url.host == "zoom.us"
+            if request.url.path == "/speech":
+                return httpx.Response(
+                    200, content=b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n"
+                )
             return httpx.Response(200, content=request.url.path.encode())
 
         def inventory(start, until, remember):
@@ -341,6 +345,58 @@ def replay(tmp_path, monkeypatch):
 
 def page(*rows, **extra):
     return {"total_records": len(rows), "meetings": list(rows), **extra}
+
+
+def test_token_without_total_requires_another_meeting_after_restart(replay):
+    run, saved, _, _ = replay
+    rows = [meeting(f"m-{i}") for i in range(300)]
+    first = {"meetings": rows, "next_page_token": "more"}
+    assert run(first, 503).error == "enumeration:HTTPStatusError"
+    retry = run(page(*rows))
+    assert retry.error == "range_unavailable" and retry.checked_until == "2026-03-03"
+    assert run(first, page(meeting("last", "a"), total_records=301)).error is None
+    assert saved == {("last", "a.m4a")}
+
+
+def test_continuation_only_applies_to_the_requested_dates(replay):
+    run, _, _, _ = replay
+    empty = {"meetings": [], "next_page_token": "more"}
+    assert run(dict(empty, **{"from": "2026-02-01"})).error == "range_unavailable"
+    assert run(page()).error is None
+    assert run(empty, 503, end=21).error == "enumeration:HTTPStatusError"
+    assert run(page(), end=21).error == "range_unavailable"
+    last = dict(meeting("last"), start_time="2026-03-21T00:00:01Z")
+    assert run(page(last), end=21).error is None
+
+
+def test_token_on_later_page_cannot_be_satisfied_by_empty_last_page(replay):
+    run, _, _, _ = replay
+    a, b, c = meeting("A"), meeting("B"), meeting("C")
+    first = page(a, total_records=2, next_page_token="second")
+    second = {"meetings": [b], "next_page_token": "third"}
+    assert run(first, second, {"meetings": []}).error == "range_unavailable"
+    assert run(page(a, b)).error == "range_unavailable"
+    assert run(page(a, b, c)).error is None
+
+
+@pytest.mark.parametrize("anonymous", [True, False])
+def test_null_file_type_preserves_transcript_id_until_verified(replay, anonymous):
+    run, saved, _, _ = replay
+    speech = meeting("A", "speech")
+    file = speech["recording_files"][0]
+    file.update(recording_type="audio_transcript", file_type=None, status="processing")
+    initial = dict(speech)
+    if anonymous:
+        del initial["uuid"]
+    assert run(page(initial)).error == "range_unavailable"
+    cc = dict(meeting("A"), recording_count=1, recording_files=[{"file_type": "CC"}])
+    assert run(page(cc)).error == "range_unavailable"
+    assert not saved
+    file["status"] = "completed"
+    assert run(page(speech), fail=True).error == "submission:ConnectionError"
+    assert run(page(cc)).error == "range_unavailable"
+    assert run(page(speech)).error is None
+    assert saved == {("A", "transcript.md"), ("A", "subtitles-speech.vtt")}
 
 
 def test_retain_meeting_total_after_interrupted_pagination(replay):
@@ -501,9 +557,27 @@ def test_anonymous_files_cannot_be_split_between_meetings(replay):
     assert run(page(meeting("A", "a", "b", "c"), meeting("B", "b", "d"))).error is None
 
 
-@pytest.mark.parametrize("legacy_key", ["   .m4a", "\0   "])
+def test_legacy_repair_rejects_valid_ids_and_ambiguous_aliases():
+    entry = {"uuid": "A", "old_name": " padded .m4a", "id": "new"}
+    for name in ("real.m4a", "subtitles-real.vtt", "subtitles- padded .txt", " .mp4\0"):
+        with pytest.raises(ValueError):
+            zoom.blank_id_repairs([dict(entry, old_name=name)])
+    with pytest.raises(ValueError):
+        zoom.blank_id_repairs([entry, dict(entry, old_name=" padded .mp4", id="another")])
+
+
+@pytest.mark.parametrize(
+    "old,legacy_key",
+    [
+        ("   .m4a", "   .m4a"),
+        ("   .m4a", "\0   "),
+        (" padded .m4a", " padded .m4a"),
+        ("subtitles-padded .vtt", "\0padded "),
+        ("subtitles-padded .mp4", "\0subtitles-padded "),
+    ],
+)
 def test_legacy_blank_repair_needs_explicit_mapping_and_verified_import(
-    tmp_path, monkeypatch, capsys, legacy_key, archive_media
+    tmp_path, monkeypatch, capsys, old, legacy_key, archive_media
 ):
     import io
     import sys
@@ -565,7 +639,6 @@ def test_legacy_blank_repair_needs_explicit_mapping_and_verified_import(
     monkeypatch.setenv("CALL_ARCHIVE_URL", "https://archive.example")
     assert main(args) == 1
     current = meeting("A", "corrected")
-    old = "   .m4a"
     with sqlite3.connect(state) as db:
         db.execute(
             "INSERT INTO pending_submissions VALUES ('zoom','test',?)",
