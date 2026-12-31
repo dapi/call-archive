@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -417,6 +418,121 @@ def test_mixed_queue_ranks_full_name_first(clients, monkeypatch, pending, hybrid
             assert len(rows) == 2
             assert "Антон Щукин" in rows[0]["passage"]
             assert rows[0]["score"] > rows[1]["score"]
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_pending_surname_preserves_indexed_spelling_rank(clients, monkeypatch, hybrid):
+    # Both spellings have the same canonical stem. The literal token distinguishes them.
+    monkeypatch.setitem(GOLD, "gate", [("На связи Marc Hudson.", vector(3, 0.21))])
+    monkeypatch.setitem(GOLD, "contact", [("На связи Mark J. Hudson.", vector(3, 0.20))])
+    monkeypatch.setitem(GOLD, "seal", [("Выступил Hudson.", VECTORS[0])])
+    if hybrid:
+        monkeypatch.setenv("JINA_URL", "mock")
+        monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[3]])
+    with app.state.pool.connection() as db:
+        load(db, 30)
+        req = Search(query="Mark Hudson", project="demo")
+        for stage in ("hidden", "pending", "ready"):
+            if stage == "hidden":
+                db.execute("UPDATE calls SET projects='{other}' WHERE source_key='seal'")
+            elif stage == "pending":
+                db.execute("UPDATE calls SET projects='{demo}' WHERE source_key='seal'")
+            else:
+                assert search.index_terms(db) == 1
+            rows = search.search(db, USER, req)["results"]
+            assert [r["key"] for r in rows[:2]] == ["contact", "gate"]
+            assert rows[0]["score"] > rows[1]["score"]
+            if stage != "hidden":
+                assert rows[2]["key"] == "seal"
+
+
+@pytest.mark.parametrize("padding", ["код,", "Да.\r", "раз\u00a0"])
+def test_bm25_boundary_keeps_whole_name(clients, padding):
+    text = padding * 1499 + "Parks приехал."
+    assert text[:6000].endswith("Park")
+    import_text(clients, "edge-window", text)
+    with app.state.pool.connection() as db:
+        db.execute("DELETE FROM term_windows")
+        for indexed in (False, True):
+            if indexed:
+                assert search.index_terms(db) == 1
+            for query in ("Park", "Парк"):
+                assert search.search(db, USER, Search(query=query))["results"] == []
+            for query in ("Parks", "Паркс"):
+                (hit,) = search.search(db, USER, Search(query=query))["results"]
+                assert "Parks" in hit["passage"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_hybrid_prefers_complete_spelling_over_cut_phrase(clients, monkeypatch, legacy):
+    text = "слово " * 431 + "он Robert Parks приехал."
+    import_text(clients, "cut-hybrid", text)
+    with app.state.pool.connection() as db:
+        db.execute("DELETE FROM term_windows")
+        if legacy:
+            db.execute("UPDATE chunks SET match_terms=NULL,match_span=NULL")
+        db.execute(
+            """UPDATE chunks SET embedding=CASE WHEN offset_chars=0
+                THEN %s::vector ELSE %s::vector END, model=%s""",
+            (vector(3, 0.21), vector(3, 0.20), search.MODEL),
+        )
+        monkeypatch.setenv("JINA_URL", "mock")
+        monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[3]])
+        for indexed in (False, True):
+            if indexed:
+                assert search.index_terms(db) == 1
+            for query, score in (("Robert Park", 0.84), ("Park", 0.04)):
+                (hit,) = search.search(db, USER, Search(query=query))["results"]
+                assert "Robert Parks" in hit["passage"]
+                assert hit["score"] == pytest.approx(score)
+
+
+def test_schema_invalidates_only_windows_with_split_words(clients):
+    text = "код," * 1499 + "Parks приехал."
+    import_text(clients, "split", text)
+    import_text(clients, "safe", "строка " * 1000)
+    schema = Path("archive/schema.sql").read_text()
+    with app.state.pool.connection() as db:
+        while search.index_terms(db):
+            pass
+        version = db.execute("SELECT preferred FROM calls WHERE native_id='split'").fetchone()[
+            "preferred"
+        ]
+        db.execute("DELETE FROM term_windows WHERE artifact_id=%s", (version,))
+        # Simulate the two pre-upgrade windows, each containing half a word.
+        for offset, part in [(0, text[:6000]), (6000, text[6000:])]:
+            ((_, length, count, freq),) = search.windows(part)
+            db.execute(
+                "INSERT INTO term_windows VALUES (%s,%s,%s,%s,%s)",
+                (version, offset, length, count, freq),
+            )
+        before = db.execute("SELECT id,offset_chars,passage FROM chunks ORDER BY id").fetchall()
+        db.execute(schema)
+        assert (
+            db.execute(
+                "SELECT count(*) AS n FROM term_windows WHERE artifact_id=%s", (version,)
+            ).fetchone()["n"]
+            == 0
+        )
+        assert not search.search(db, USER, Search(query="Park"))["results"]
+        assert "Parks" in search.search(db, USER, Search(query="Паркс"))["results"][0]["passage"]
+        assert search.index_terms(db) == 1
+        db.execute(schema)
+        assert search.index_terms(db) == 0
+        assert (
+            db.execute("SELECT id,offset_chars,passage FROM chunks ORDER BY id").fetchall()
+            == before
+        )
+        assert not search.search(db, USER, Search(query="Park"))["results"]
+        assert "Parks" in search.search(db, USER, Search(query="Паркс"))["results"][0]["passage"]
+
+
+def test_oversized_word_does_not_create_partial_terms_or_hide_following_words():
+    text = "а" * 12001 + ",Parks"
+    first, second = search.windows(text)
+    assert first[:3] == (0, 12001, 0)
+    assert second[:2] == (12001, 6)
+    assert "literal:parks" in second[3].obj
 
 
 def test_quality_distinguishes_calls_from_passages():

@@ -83,16 +83,35 @@ def embed(texts, task):
     return [json.dumps(r["embedding"], allow_nan=False) for r in data]
 
 
+WINDOW_SIZE = 6000
+# The term tokenizer treats underscores and changes between letters and
+# digits as separators, even inside a long technical identifier.
+WORD_RUN = re.compile(r"[^\W\d_]+|\d+")
+
+
 def windows(text):
     start = 0
     while start < len(text):
-        end = min(start + 6000, len(text))
+        end = min(start + WINDOW_SIZE, len(text))
         if end < len(text):
-            boundary = text.rfind("\n", start + 3000, end)
+            boundary = text.rfind("\n", start + WINDOW_SIZE // 2, end)
             if boundary < 0:
-                boundary = text.rfind(" ", start + 3000, end)
+                boundary = text.rfind(" ", start + WINDOW_SIZE // 2, end)
             if boundary >= 0:
                 end = boundary + 1
+            elif WORD_RUN.fullmatch(text, end - 1, end + 1):
+                # Dense text (e.g. CR-only lines or comma-separated names) can
+                # have no spaces. Move the entire last word to the next window.
+                tail = WORD_RUN.match(text[start:end][::-1])
+                if tail.end() < WINDOW_SIZE:
+                    end -= tail.end()
+                else:
+                    # A single oversized token has no safe split. Skip its
+                    # features without inventing partial words or losing offsets.
+                    end = WORD_RUN.match(text, start).end()
+                    yield start, end - start, 0, Jsonb({})
+                    start = end
+                    continue
         terms = Counter(normalized_terms(text[start:end]))
         yield start, end - start, sum(terms.values()), Jsonb(terms)
         start = end
@@ -321,26 +340,30 @@ def search(db, user, req):
           e.offset_chars < w.offset_chars+w.length_chars AND
           e.end_chars>w.offset_chars
     ), candidates AS (
+        -- Never present a truncated phrase as a quote, even when its
+        -- embedding beats the overlapping chunk containing the whole word.
         SELECT *,max(partial_relevance) OVER (PARTITION BY artifact_id) AS peak,
-          bool_or(matched AND window_relevance IS NULL) OVER () AS pending_hit
-        FROM signals WHERE matched OR exact OR similarity>0
+          max(window_relevance) OVER () AS best_window,
+          max(partial_relevance) FILTER (WHERE window_relevance IS NOT NULL) OVER () AS best_local
+        FROM signals WHERE NOT cut_phrase AND (matched OR exact OR similarity>0)
     ), weighted AS (
         -- Only the strongest local match earns the full BM25 window score.
         -- Keep window-only matches when the two tokenizers disagree.
         SELECT *,CASE
-          -- A pending match has no BM25 score. Compare canonical passage
-          -- evidence for all contenders on the same scale for this query.
-          WHEN pending_hit AND matched THEN partial_relevance
           WHEN window_relevance IS NOT NULL AND peak > 0
             THEN window_relevance * (coalesce(partial_relevance,0) / peak)
-          WHEN matched OR exact THEN coalesce(window_relevance,partial_relevance)
+          WHEN window_relevance IS NOT NULL THEN window_relevance
+          -- Map pending evidence onto the indexed scale. A pending result
+          -- with twice the strongest indexed local evidence gets twice the
+          -- top window score. Indexed matches retain their BM25 ordering.
+          WHEN matched OR exact THEN partial_relevance * coalesce(best_window / nullif(best_local,0),1)
         END AS lexical FROM candidates
     ), best AS (
         -- Combine signals only for the same chunk, then pick a single result per call.
         SELECT DISTINCT ON (call_id) call_id,id,
           (CASE WHEN exact THEN 1 ELSE 0 END)
             +coalesce(0.8*lexical/nullif(max(lexical) OVER (),0),0)+0.2*similarity AS score
-        FROM weighted ORDER BY call_id,exact DESC,score DESC,partial_relevance DESC NULLS LAST,cut_phrase,id
+        FROM weighted ORDER BY call_id,exact DESC,score DESC,partial_relevance DESC NULLS LAST,id
     ), page AS MATERIALIZED (
         SELECT * FROM best ORDER BY score DESC,call_id LIMIT %(limit)s OFFSET %(skip)s
     )
