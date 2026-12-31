@@ -96,12 +96,11 @@ def _snapshot(args, remember):
         peers=ids,
         snapshot_rows=(
             (
-                native,
                 when.isoformat() if when else None,
                 [name] if Path(name).suffix.lower() in SUFFIXES else [],
                 1,
             )
-            for native, name, when in selected
+            for _, name, when in selected
         ),
         candidates=(
             (row["id"], row["recorded_at"].isoformat(), [row["audio"].name], 1) for row in rows

@@ -371,3 +371,21 @@ def test_partial_recovery_never_binds_or_submits_conflicting_id(
     catalog(("B", "a.wav", day), last, *unrelated)
     assert regular(expected=0)["checked_until"] == "2026-03-31"
     assert sent == [("B", "a.wav"), ("A", second)] + ([("C", "c.wav")] if extra else [])
+
+
+def test_partial_recovery_detects_new_conflict_with_known_peer(tmp_path, catalog, regular):
+    day = stamp(date(2026, 3, 15))
+    for name in ("a.wav", "b.wav", "c.wav", "peer.wav"):
+        (tmp_path / name).write_bytes(name.encode())
+    first = ("A", "a.wav", day)
+    last = ("A", "b.wav", day + 1)
+    peer = ("D", "peer.wav", day + 2)
+    catalog(first, last, peer)
+    assert regular()["completed"] == 0
+    catalog(first, ("D", "c.wav", day + 3), peer)
+    assert regular()["completed"] == 0
+    restored = [("B", "a.wav", day), last, peer]
+    catalog(*restored)
+    assert regular()["completed"] == 0
+    catalog(*restored, ("C", "c.wav", day + 3))
+    assert regular(expected=0)["completed"] == 4

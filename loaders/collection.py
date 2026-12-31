@@ -275,20 +275,15 @@ class Pending:
             for _, names, _ in group["rows"]
             for name in names
         }
-        # Previously identified peers already have durable submission markers.
-        # Keep them out of the matching graph for a large catalog.
-        known = {
-            peer for bounds, group in self.groups if bounds == window for peer in group["known"]
-        }
+        # Even a previously known peer can now share its ID with a new row.
+        # Keep all rows together so each needs a distinct match on recovery.
         evidence = []
-        for native, stamp, names, count in rows:
-            if isinstance(native, str) and _digest(native) in known:
-                continue
+        for stamp, names, count in rows:
             when, hashes, size = _group(stamp, names, count)
             evidence.append((when, [h for h in hashes if h not in claimed], size))
         if evidence:
             with self.db:
-                self._save_group(window, {"rows": evidence, "known": sorted(known)})
+                self._save_group(window, {"rows": evidence, "known": []})
 
     def replay(self, enumerate_inventory, start, end):
         # Recheck the exact bounds that produced a total. A new meeting on
