@@ -62,7 +62,10 @@ CREATE TABLE IF NOT EXISTS chunks (
 ALTER TABLE chunks ADD COLUMN IF NOT EXISTS citation_v2 boolean NOT NULL DEFAULT false;
 -- NULL marks chunks written before per-passage normalization was introduced.
 ALTER TABLE chunks ADD COLUMN IF NOT EXISTS match_terms text[];
-CREATE INDEX IF NOT EXISTS chunks_missing_terms ON chunks(id) WHERE match_terms IS NULL;
+-- Zero-based portion containing complete words. Older term arrays can include cut words.
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS match_span int4range;
+CREATE INDEX IF NOT EXISTS chunks_missing_span ON chunks(id)
+    WHERE match_span IS NULL OR match_terms IS NULL;
 CREATE INDEX IF NOT EXISTS chunks_fts ON chunks USING gin(lexemes);
 CREATE INDEX IF NOT EXISTS chunks_unindexed ON chunks(id) WHERE embedding IS NULL;
 CREATE TABLE IF NOT EXISTS term_windows (

@@ -7,6 +7,7 @@ from collections import Counter
 
 import httpx
 from psycopg.types.json import Jsonb
+from psycopg.types.range import Range
 
 from .lines import covering_lines, line_ends
 from .terms import normalized_terms, passage_terms
@@ -29,6 +30,23 @@ def segments(text):
         if end == len(text):
             break
         start = end - 200
+
+
+def passage_index(passage, before, after):
+    """Exclude incomplete edge words without changing the cited text or its offset."""
+    start, end = 0, len(passage)
+    if re.match(r"\w", before) and (left := re.match(r"\w+", passage)):
+        start = left.end()
+    if re.match(r"\w", after) and (right := re.match(r"\w+", passage[::-1])):
+        end = max(start, end - right.end())
+    return passage_terms(passage[start:end]), Range(start, end)
+
+
+def indexed_segments(text):
+    for part in segments(text):
+        start, _, _, passage = part
+        end = start + len(passage)
+        yield *part, *passage_index(passage, text[max(0, start - 1) : start], text[end : end + 1])
 
 
 def embed(texts, task):
@@ -80,16 +98,28 @@ def windows(text):
         start = end
 
 
+# substr() uses one-based positions. Read only the two neighbours, never send
+# the whole recording over the wire for every chunk of a long transcript.
+MISSING_TERMS = """SELECT k.id,k.passage,
+    substr(a.content,k.offset_chars,1) AS before,
+    substr(a.content,k.offset_chars+length(k.passage)+1,1) AS after
+    FROM chunks k JOIN artifacts a ON a.id=k.artifact_id
+    JOIN calls c ON c.id=a.call_id
+    WHERE (k.match_span IS NULL OR k.match_terms IS NULL)"""
+
+
 def backfill_passage_terms(db):
-    # Bound lock duration and memory even for long transcripts. Empty arrays
-    # are complete, so a passage containing only stop words is processed once.
-    batch = db.execute("""SELECT id,passage FROM chunks WHERE match_terms IS NULL
-        ORDER BY id LIMIT 128 FOR UPDATE SKIP LOCKED""").fetchall()
+    batch = db.execute(
+        MISSING_TERMS + " ORDER BY k.id LIMIT 128 FOR UPDATE OF k SKIP LOCKED"
+    ).fetchall()
     if batch:
         with db.cursor() as cur:
             cur.executemany(
-                "UPDATE chunks SET match_terms=%s WHERE id=%s",
-                ((passage_terms(row["passage"]), row["id"]) for row in batch),
+                "UPDATE chunks SET match_terms=%s,match_span=%s WHERE id=%s",
+                (
+                    (*passage_index(row["passage"], row["before"], row["after"]), row["id"])
+                    for row in batch
+                ),
             )
     return len(batch)
 
@@ -160,6 +190,43 @@ def exact_pattern(query):
     return start + re.escape(query.lower()) + end
 
 
+def legacy_matches(db, params):
+    """Use the import normalizer until the background worker reaches these rows."""
+    # Skip the server-side cursor and its joins once the migration is complete.
+    if not db.execute(
+        "SELECT 1 FROM chunks WHERE match_span IS NULL OR match_terms IS NULL LIMIT 1", {}
+    ).fetchone():
+        return Jsonb({})
+    wanted = set(params["local_terms"])
+    literal = params["q"].lower()
+    matches = {}
+    # Old arrays may contain extra edge tokens, so use them only as a prefilter.
+    # Without an array, matching windows can rule out unrelated recordings.
+    # Exact phrases (including stop words) and pending windows need a separate path.
+    with db.cursor(name="legacy_matches") as cur:
+        cur.execute(
+            MISSING_TERMS
+            + " AND "
+            + FILTERS
+            + """
+            AND (%(all)s OR c.preferred=a.id)
+            AND (k.match_terms && %(local_terms)s::text[]
+                OR strpos(lower(k.passage),lower(%(q)s))>0
+                OR (k.match_terms IS NULL AND (
+                    NOT EXISTS (SELECT 1 FROM term_windows w WHERE w.artifact_id=k.artifact_id)
+                    OR EXISTS (SELECT 1 FROM term_windows w WHERE w.artifact_id=k.artifact_id
+                               AND w.frequencies ?| %(local_terms)s::text[]))))""",
+            params,
+        )
+        for row in cur:
+            passage = row["passage"]
+            terms, span = passage_index(passage, row["before"], row["after"])
+            hits = wanted.intersection(terms)
+            if hits or literal in passage[span.lower : span.upper].lower():
+                matches[row["id"]] = [span.lower, span.upper, sorted(hits)]
+    return Jsonb(matches)
+
+
 def search(db, user, req):
     vector = None
     if os.getenv("JINA_URL"):
@@ -177,17 +244,21 @@ def search(db, user, req):
         "local_terms": [t for t in terms if not t.startswith("literal:")],
         "pattern": exact_pattern(req.query),
     }
+    params["legacy"] = legacy_matches(db, params)
     rows = db.execute(
         """WITH eligible AS MATERIALIZED (
         SELECT c.id AS call_id,k.id,k.artifact_id AS version,k.offset_chars,
             k.offset_chars+length(k.passage) AS end_chars,
-            CASE WHEN strpos(lower(k.passage),lower(%(q)s))>0
-                THEN lower(k.passage) ~ %(pattern)s ELSE false END AS exact,
-            -- Imported passages already have canonical terms, even if the
-            -- window worker is behind. Use existing Russian lexemes during backfill.
-            CASE WHEN k.match_terms IS NULL THEN ARRAY(
-                SELECT t FROM unnest(%(local_terms)s::text[]) t
-                WHERE left(t,5)='stem:' AND substr(t,6)=ANY(tsvector_to_array(k.lexemes)))
+            -- A phrase that only looks complete at a cut must lose ties to
+            -- an overlapping passage showing the actual word.
+            CASE WHEN strpos(lower(k.passage),lower(%(q)s))>0 THEN
+                CASE WHEN lower(substr(k.passage,1+lower(bounds.span),upper(bounds.span)-lower(bounds.span)))
+                          ~ %(pattern)s THEN 1
+                     WHEN lower(k.passage) ~ %(pattern)s THEN -1
+                     ELSE 0 END
+                ELSE 0 END AS phrase,
+            CASE WHEN k.match_terms IS NULL OR k.match_span IS NULL THEN ARRAY(
+                SELECT jsonb_array_elements_text(legacy.hit->2))
               WHEN k.match_terms && %(local_terms)s::text[] THEN ARRAY(
                 SELECT t FROM unnest(%(local_terms)s::text[]) t WHERE t=ANY(k.match_terms))
             END AS local_hits,
@@ -198,6 +269,10 @@ def search(db, user, req):
               ELSE 0 END AS similarity
         FROM calls c JOIN artifacts a ON c.id=a.call_id
         JOIN chunks k ON a.id=k.artifact_id
+        CROSS JOIN LATERAL (SELECT %(legacy)s::jsonb->(k.id::text) AS hit) legacy
+        CROSS JOIN LATERAL (SELECT CASE WHEN k.match_span IS NOT NULL THEN k.match_span
+            WHEN legacy.hit IS NOT NULL THEN int4range((legacy.hit->>0)::int,(legacy.hit->>1)::int)
+            ELSE 'empty'::int4range END AS span) bounds
         WHERE """
         + FILTERS
         + """ AND (%(all)s OR c.preferred=a.id)
@@ -237,7 +312,7 @@ def search(db, user, req):
         FROM hits GROUP BY id
     ), signals AS MATERIALIZED (
         SELECT e.call_id,e.id,w.artifact_id,w.relevance AS window_relevance,
-            p.relevance AS partial_relevance,e.exact,
+            p.relevance AS partial_relevance,e.phrase=1 AS exact,e.phrase<0 AS cut_phrase,
             w.artifact_id IS NOT NULL OR (p.id IS NOT NULL AND NOT EXISTS (
               SELECT 1 FROM term_windows tw WHERE tw.artifact_id=e.version)) AS matched,
             e.similarity
@@ -246,12 +321,16 @@ def search(db, user, req):
           e.offset_chars < w.offset_chars+w.length_chars AND
           e.end_chars>w.offset_chars
     ), candidates AS (
-        SELECT *,max(partial_relevance) OVER (PARTITION BY artifact_id) AS peak
+        SELECT *,max(partial_relevance) OVER (PARTITION BY artifact_id) AS peak,
+          bool_or(matched AND window_relevance IS NULL) OVER () AS pending_hit
         FROM signals WHERE matched OR exact OR similarity>0
     ), weighted AS (
         -- Only the strongest local match earns the full BM25 window score.
         -- Keep window-only matches when the two tokenizers disagree.
         SELECT *,CASE
+          -- A pending match has no BM25 score. Compare canonical passage
+          -- evidence for all contenders on the same scale for this query.
+          WHEN pending_hit AND matched THEN partial_relevance
           WHEN window_relevance IS NOT NULL AND peak > 0
             THEN window_relevance * (coalesce(partial_relevance,0) / peak)
           WHEN matched OR exact THEN coalesce(window_relevance,partial_relevance)
@@ -261,7 +340,7 @@ def search(db, user, req):
         SELECT DISTINCT ON (call_id) call_id,id,
           (CASE WHEN exact THEN 1 ELSE 0 END)
             +coalesce(0.8*lexical/nullif(max(lexical) OVER (),0),0)+0.2*similarity AS score
-        FROM weighted ORDER BY call_id,exact DESC,score DESC,partial_relevance DESC NULLS LAST,id
+        FROM weighted ORDER BY call_id,exact DESC,score DESC,partial_relevance DESC NULLS LAST,cut_phrase,id
     ), page AS MATERIALIZED (
         SELECT * FROM best ORDER BY score DESC,call_id LIMIT %(limit)s OFFSET %(skip)s
     )

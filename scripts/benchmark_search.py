@@ -18,7 +18,6 @@ from psycopg.rows import dict_row
 
 from archive import search
 from archive.models import Identity, Search
-from archive.terms import passage_terms
 
 
 @dataclass(frozen=True)
@@ -146,11 +145,11 @@ def load(db, size):
     for n, (key, projects, parts) in enumerate(specs, 1):
         content = transcript(*(text for text, _ in parts))
         calls.append((n, key, projects, content))
-        passages = list(search.segments(content))
+        passages = list(search.indexed_segments(content))
         assert len(passages) == len(parts)
         for i, (part, (text, embedding)) in enumerate(zip(passages, parts, strict=True)):
-            assert [j for j, candidate in enumerate(passages) if text in candidate[-1]] == [i]
-            chunks.append((n, *part, embedding, passage_terms(part[-1])))
+            assert [j for j, candidate in enumerate(passages) if text in candidate[3]] == [i]
+            chunks.append((n, *part[:4], embedding, *part[4:]))
         if key != "seal":  # Simulate a text whose lexical index has not caught up yet.
             windows.extend((n, *window) for window in search.windows(content))
     copy_rows(db, "fixture", calls)
@@ -162,12 +161,12 @@ def load(db, size):
               'fixture.txt',encode(sha256(convert_to(content,'UTF8')),'hex'),
               octet_length(content),'text/plain',convert_to(content,'UTF8'),content FROM fixture""")
     db.execute("""CREATE TEMP TABLE fixture_chunks (n int, offset_chars int, start_line int,
-               end_line int, passage text, embedding vector(1024), match_terms text[]) ON COMMIT DROP""")
+               end_line int, passage text, embedding vector(1024), match_terms text[],match_span int4range) ON COMMIT DROP""")
     copy_rows(db, "fixture_chunks", chunks)
     db.execute(
         """INSERT INTO chunks(artifact_id,offset_chars,start_line,end_line,passage,
-               embedding,model,citation_v2,match_terms) SELECT ('1'||lpad(n::text,31,'0'))::uuid,offset_chars,start_line,end_line,
-               passage,embedding,%s,true,match_terms FROM fixture_chunks ORDER BY n,offset_chars""",
+               embedding,model,citation_v2,match_terms,match_span) SELECT ('1'||lpad(n::text,31,'0'))::uuid,offset_chars,start_line,end_line,
+               passage,embedding,%s,true,match_terms,match_span FROM fixture_chunks ORDER BY n,offset_chars""",
         (search.MODEL,),
     )
     db.execute(
@@ -187,6 +186,9 @@ class Explain:
     def __init__(self, db):
         self.db = db
         self.plan = []
+
+    def cursor(self, **kwargs):
+        return self.db.cursor(**kwargs)
 
     def execute(self, statement, params):
         plan = self.db.execute("EXPLAIN (ANALYZE, BUFFERS) " + statement, params).fetchall()
