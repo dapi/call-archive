@@ -1,4 +1,7 @@
+import itertools
 import json
+import random
+from collections import Counter
 from pathlib import Path
 
 import httpx
@@ -533,6 +536,202 @@ def test_oversized_word_does_not_create_partial_terms_or_hide_following_words():
     assert first[:3] == (0, 12001, 0)
     assert second[:2] == (12001, 6)
     assert "literal:parks" in second[3].obj
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    "answer,query,suffix,cut",
+    [
+        ("Код заказа 123.", "код 123", "код 1234 подтверждён.", 7),
+        ("Открыли Парк.", "Park", "Parks приехал.", 4),
+    ],
+)
+def test_cut_does_not_erase_real_hits(clients, legacy, answer, query, suffix, cut):
+    prefix = answer + " "
+    text = prefix + ("слово " * 440)[: 2599 - cut - len(prefix)] + " " + suffix
+    assert text[:2600].endswith(query)
+    import_text(clients, "independent", text)
+    with app.state.pool.connection() as db:
+        db.execute("DELETE FROM term_windows")
+        if legacy:
+            db.execute("UPDATE chunks SET match_terms=NULL,match_span=NULL")
+        for indexed in (False, True):
+            if indexed:
+                search.index_terms(db)
+            (hit,) = search.search(db, USER, Search(query=query))["results"]
+            assert answer in hit["passage"]
+            assert not hit["passage"].endswith(query)
+            start = hit["offset_chars"]
+            assert hit["passage"] == text[start : start + len(hit["passage"])]
+            assert hit["score"] == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_spelling_survives_every_queue_order(clients, monkeypatch, hybrid):
+    for key, text, score in [
+        ("gate", "Marc Hudson.", 0.21),
+        ("contact", "Mark J. Hudson.", 0.20),
+        ("seal", "Выступил Hudson.", 0.19),
+    ]:
+        monkeypatch.setitem(GOLD, key, [(text, vector(3, score))])
+    if hybrid:
+        monkeypatch.setenv("JINA_URL", "mock")
+        monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[3]])
+    with app.state.pool.connection() as db:
+        load(db, 30)
+        search.index_terms(db)
+        for legacy in (False, True):
+            if legacy:
+                db.execute("UPDATE chunks SET match_terms=NULL,match_span=NULL")
+            for flags in itertools.product((False, True), repeat=3):
+                pending = [
+                    k for k, flag in zip(("gate", "contact", "seal"), flags, strict=True) if flag
+                ]
+                db.execute(
+                    "DELETE FROM term_windows WHERE artifact_id IN (SELECT preferred FROM calls WHERE source_key=ANY(%s))",
+                    (pending,),
+                )
+                rows = search.search(db, USER, Search(query="Mark Hudson", project="demo"))[
+                    "results"
+                ]
+                assert rows[0]["key"] == "contact", (pending, legacy)
+                assert rows[0]["score"] > rows[1]["score"]
+                assert search.index_terms(db) == len(pending)
+
+
+@pytest.mark.parametrize("separator", [".", ",", "．", "，"])
+def test_decimal_retrieval_before_and_after_indexing(clients, separator):
+    text = "код," * 1498 + "и," + f"123{separator}4567 руб."
+    import_text(clients, "fraction", text)
+    with app.state.pool.connection() as db:
+        db.execute("DELETE FROM term_windows")
+        for indexed in (False, True):
+            if indexed:
+                search.index_terms(db)
+            for q in ("номер 123", "номер 4567", "123", "4567"):
+                assert not search.search(db, USER, Search(query=q))["results"], q
+            for q in ("123,4567", "123.4567"):
+                (row,) = search.search(db, USER, Search(query=q))["results"]
+                assert f"123{separator}4567" in row["passage"]
+
+
+def test_upgrade_repairs_old_decimal_windows_and_latin_terms(clients):
+    text = "код," * 1498 + "и," + "123.4567 Mark J. Hudson."
+    import_text(clients, "upgrade", text)
+    schema = Path("archive/schema.sql").read_text()
+    with app.state.pool.connection() as db, db.transaction(force_rollback=True):
+        version = db.execute("SELECT preferred FROM calls").fetchone()["preferred"]
+        # Simulate the previous schema and its split just after the decimal point.
+        db.execute("ALTER TABLE chunks DROP COLUMN match_version")
+        db.execute("UPDATE chunks SET match_terms=ARRAY['stem:марк']")
+        db.execute("DELETE FROM term_windows")
+        for offset, part in ((0, text[:5998]), (5998, text[5998:])):
+            ((_, length, count, freq),) = search.windows(part)
+            db.execute(
+                "INSERT INTO term_windows VALUES (%s,%s,%s,%s,%s)",
+                (version, offset, length, count, freq),
+            )
+        db.execute(schema)
+        assert db.execute("SELECT count(*) AS n FROM term_windows").fetchone()["n"] == 0
+        for state in ("old", "windows", "complete"):
+            if state == "windows":
+                assert search.index_terms(db) == 1
+            if state == "complete":
+                assert search.backfill_passage_terms(db) == 3
+                db.execute(schema)
+                assert search.index_terms(db) == search.backfill_passage_terms(db) == 0
+                assert db.execute(
+                    "SELECT 1 FROM chunks WHERE 'literal:mark'=ANY(match_terms)"
+                ).fetchone()
+            for q in ("123,4567", "Mark Hudson"):
+                (hit,) = search.search(db, USER, Search(query=q))["results"]
+                assert "123.4567 Mark J. Hudson" in hit["passage"]
+            assert not search.search(db, USER, Search(query="номер 123"))["results"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_independent_answer_survives_same_terms_in_neighbour(clients, legacy):
+    text = "Код заказа 123.".ljust(2593) + "код 1234 подтверждён. Завтра 123 дня."
+    import_text(clients, "same-terms", text)
+    with app.state.pool.connection() as db:
+        db.execute("DELETE FROM term_windows")
+        if legacy:
+            db.execute("UPDATE chunks SET match_version=1")
+        for indexed in (False, True):
+            if indexed:
+                search.index_terms(db)
+            (hit,) = search.search(db, USER, Search(query="код 123"))["results"]
+            assert "Код заказа 123." in hit["passage"]
+            assert not hit["passage"].endswith("код 123")
+
+
+def test_successive_cuts_do_not_hide_full_name(clients, monkeypatch):
+    text = (" " * 2589 + "Robert Parks").ljust(4989) + "Robert Parks приехал."
+    import_text(clients, "two-cuts", text)
+    with app.state.pool.connection() as db:
+        db.execute("DELETE FROM term_windows")
+        db.execute(
+            """UPDATE chunks SET embedding=CASE WHEN offset_chars=0 THEN %s::vector ELSE %s::vector END, model=%s""",
+            (vector(3, 0.21), vector(3, 0.20), search.MODEL),
+        )
+        monkeypatch.setenv("JINA_URL", "mock")
+        monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[3]])
+        for indexed in (False, True):
+            if indexed:
+                search.index_terms(db)
+            (hit,) = search.search(db, USER, Search(query="Robert Park"))["results"]
+            assert "Robert Parks" in hit["passage"]
+            assert hit["score"] == pytest.approx(0.84)
+
+
+@pytest.mark.parametrize("suffix", ["2", "_backup"])
+def test_exact_bonus_requires_real_boundary(clients, suffix):
+    import_text(clients, "identifier", " " * 2589 + "Robert Park" + suffix)
+    with app.state.pool.connection() as db:
+        db.execute("DELETE FROM term_windows")
+        for indexed in (False, True):
+            if indexed:
+                search.index_terms(db)
+            (hit,) = search.search(db, USER, Search(query="Robert Park"))["results"]
+            assert "Robert Park" + suffix in hit["passage"]
+            assert hit["score"] < 1
+
+
+def test_generated_token_boundaries():
+    rng = random.Random(27)
+    for _ in range(100):
+        token = rng.choice(
+            [
+                "Parks",
+                "Марина",
+                "123.4567",
+                "123,4567",
+                "12345",
+                "1,2,3,4,5",
+                "Ｐａｒｋｓ",
+                "２０２５.１２",
+                "Straße",
+            ]
+        )
+        cut = rng.randrange(1, len(token))
+        padding = rng.choice(["код,", "да\r", "abc_", "да\u00a0"])
+        for boundary in (2400, 2600, 6000):
+            prefix = (padding * 2100)[: boundary - cut - 1] + ";"
+            text = prefix + token + "; " + "после " * 50
+            terms = Counter(search.normalized_terms(text))
+            actual = Counter()
+            pos = 0
+            for offset, length, count, freq in search.windows(text):
+                assert offset == pos and length > 0
+                assert sum(freq.obj.values()) == count
+                actual.update(freq.obj)
+                pos += length
+            assert pos == len(text)
+            assert actual == terms, (token, cut, boundary)
+            passages = set()
+            for *_, local, span in search.indexed_segments(text):
+                passages.update(local)
+            assert passages == set(search.passage_terms(text)), (token, cut, boundary)
 
 
 def test_quality_distinguishes_calls_from_passages():
