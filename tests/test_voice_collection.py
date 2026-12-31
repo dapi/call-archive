@@ -361,6 +361,13 @@ def test_partial_recovery_never_binds_or_submits_conflicting_id(
         assert status["checked_until"] is None
         assert sent == []
 
+    if extra:
+        # Restoring the original group alone must not erase a new discovery.
+        catalog(("B", "a.wav", day), last)
+        assert regular()["checked_until"] is None
+        assert sent == []
+        assert b"c.wav" not in (tmp_path / "state.sqlite").read_bytes()
+
     catalog(("B", "a.wav", day), last, *unrelated)
     assert regular(expected=0)["checked_until"] == "2026-03-31"
     assert sent == [("B", "a.wav"), ("A", second)] + ([("C", "c.wav")] if extra else [])

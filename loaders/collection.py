@@ -263,6 +263,33 @@ class Pending:
             (*self.key, str(start), str(end), json.dumps(snapshot), len(snapshot["rows"])),
         )
 
+    def _remember_partial_snapshot(self, window, rows):
+        # A partial retry can reveal new recordings. Preserve their evidence
+        # without trusting a provisional ID. A filename already claimed by an
+        # earlier group may be temporarily reused; retain the original claim
+        # and require a distinct row for each observed timestamp in this scan.
+        claimed = {
+            name
+            for bounds, group in self.groups
+            if bounds == window
+            for _, names, _ in group["rows"]
+            for name in names
+        }
+        # Previously identified peers already have durable submission markers.
+        # Keep them out of the matching graph for a large catalog.
+        known = {
+            peer for bounds, group in self.groups if bounds == window for peer in group["known"]
+        }
+        evidence = []
+        for native, stamp, names, count in rows:
+            if isinstance(native, str) and _digest(native) in known:
+                continue
+            when, hashes, size = _group(stamp, names, count)
+            evidence.append((when, [h for h in hashes if h not in claimed], size))
+        if evidence:
+            with self.db:
+                self._save_group(window, {"rows": evidence, "known": sorted(known)})
+
     def replay(self, enumerate_inventory, start, end):
         # Recheck the exact bounds that produced a total. A new meeting on
         # another day must not make up for a missing row on a failed page.
@@ -292,12 +319,12 @@ class Pending:
         peers=(),
         days=(),
         candidates=(),
-        require_snapshot_coverage=False,
+        snapshot_rows=None,
     ):
         snapshot_candidates = (
             [_candidate(window, *row) for row in candidates] if self.groups else []
         )
-        if require_snapshot_coverage:
+        if snapshot_rows is not None:
             # A local catalog is a complete snapshot of this exact replay window.
             # Until every ambiguous row is accounted for, even a now-unique ID
             # could belong to the missing sibling. Do not persist its bindings.
@@ -306,6 +333,7 @@ class Pending:
                     reported < self.windows.get(window, 0)
                     or not _covered(window, snapshot, snapshot_candidates)
                 ):
+                    self._remember_partial_snapshot(window, snapshot_rows)
                     raise RangeUnavailable
 
         # Discovery is durable even if the continuation token or a later page
