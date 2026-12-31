@@ -252,10 +252,31 @@ def transliterate(word):
     return "".join(result)
 
 
+# Keep source offsets when case folding expands a letter (ß) or NFKC
+# converts full-width digits. Source runs can include letters outside the
+# two indexed alphabets so a cut never creates artificial subwords.
+NUMBER = r"\d+(?:[.,，．]\d+)?"
+SOURCE_TOKEN = re.compile(r"[^\W\d_]+|" + NUMBER)
+TOKEN = re.compile(r"[a-zа-я]+|" + NUMBER, re.ASCII)
+
+
+def crossing_token(text, start, boundary):
+    """Find a token crossing boundary, including cuts on either side of a decimal point."""
+    if boundary <= start or boundary >= len(text):
+        return None
+    if text[boundary - 1].isspace() or text[boundary].isspace():
+        return None
+    # Look two characters ahead to distinguish punctuation from a decimal separator.
+    for token in SOURCE_TOKEN.finditer(text, start, boundary + 2):
+        if token.start() < boundary < token.end():
+            return token
+    return None
+
+
 def normalized_terms(text):
     text = unicodedata.normalize("NFKC", text).casefold().replace("ё", "е")
     result = []
-    for word in re.findall(r"[a-zа-я]+|[0-9]+(?:[.,][0-9]+)?", text):
+    for word in TOKEN.findall(text):
         if word in STOP:
             continue
         if word[0].isdigit():
@@ -273,5 +294,5 @@ def normalized_terms(text):
 
 
 def passage_terms(text):
-    """One entry per normalized term, independent of script or repetitions."""
-    return list(dict.fromkeys(t for t in normalized_terms(text) if not t.startswith("literal:")))
+    """Count each term once, retaining original spellings for Latin queries."""
+    return list(dict.fromkeys(normalized_terms(text)))

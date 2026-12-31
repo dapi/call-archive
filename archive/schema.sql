@@ -64,8 +64,6 @@ ALTER TABLE chunks ADD COLUMN IF NOT EXISTS citation_v2 boolean NOT NULL DEFAULT
 ALTER TABLE chunks ADD COLUMN IF NOT EXISTS match_terms text[];
 -- Zero-based portion containing complete words. Older term arrays can include cut words.
 ALTER TABLE chunks ADD COLUMN IF NOT EXISTS match_span int4range;
-CREATE INDEX IF NOT EXISTS chunks_missing_span ON chunks(id)
-    WHERE match_span IS NULL OR match_terms IS NULL;
 CREATE INDEX IF NOT EXISTS chunks_fts ON chunks USING gin(lexemes);
 CREATE INDEX IF NOT EXISTS chunks_unindexed ON chunks(id) WHERE embedding IS NULL;
 CREATE TABLE IF NOT EXISTS term_windows (
@@ -77,6 +75,24 @@ CREATE TABLE IF NOT EXISTS term_windows (
     PRIMARY KEY (artifact_id,offset_chars)
 );
 CREATE INDEX IF NOT EXISTS term_windows_lookup ON term_windows USING gin(frequencies);
+-- v2 keeps literal spellings and treats decimal numbers as single tokens.
+-- Existing passages remain readable while the bounded worker refreshes them.
+-- Old windows may have moved the cut *after* the decimal point, even at
+-- lengths below 6000. Invalidate the derived windows of such versions once.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                   WHERE attrelid='chunks'::regclass AND attname='match_version' AND NOT attisdropped) THEN
+        ALTER TABLE chunks ADD COLUMN match_version smallint NOT NULL DEFAULT 1;
+        DELETE FROM term_windows WHERE artifact_id IN (
+            SELECT w.artifact_id FROM term_windows w JOIN artifacts a ON a.id=w.artifact_id
+            WHERE w.offset_chars>0
+              AND substr(a.content,w.offset_chars-1,4) ~ '[[:digit:]][.,，．][[:digit:]]'
+        );
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS chunks_pending_tokens ON chunks(id)
+    WHERE match_version<2 OR match_span IS NULL OR match_terms IS NULL;
 -- Older BM25 windows could cut words at 6000 characters. Invalidate only
 -- affected derived indexes as a unit so search uses passage terms until the
 -- worker rebuilds them. Whole-word windows never satisfy this condition.

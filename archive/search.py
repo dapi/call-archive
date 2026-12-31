@@ -10,7 +10,7 @@ from psycopg.types.json import Jsonb
 from psycopg.types.range import Range
 
 from .lines import covering_lines, line_ends
-from .terms import normalized_terms, passage_terms
+from .terms import SOURCE_TOKEN, crossing_token, normalized_terms, passage_terms
 
 MODEL = "jina-embeddings-v5-text-small-retrieval-mlx"
 
@@ -32,21 +32,48 @@ def segments(text):
         start = end - 200
 
 
-def passage_index(passage, before, after):
-    """Exclude incomplete edge words without changing the cited text or its offset."""
-    start, end = 0, len(passage)
-    if re.match(r"\w", before) and (left := re.match(r"\w+", passage)):
-        start = left.end()
-    if re.match(r"\w", after) and (right := re.match(r"\w+", passage[::-1])):
-        end = max(start, end - right.end())
-    return passage_terms(passage[start:end]), Range(start, end)
+def passage_index(text, start, end, first):
+    """Index complete tokens only. Span coordinates are relative to the passage."""
+    left = start
+    if first and first.start() < start < first.end():
+        left = min(end, first.end())
+    right = crossing_token(text, left, end)
+    stop = right.start() if right else end
+    # PostgreSQL word boundaries also join adjacent letters, digits and
+    # underscores. A raw cut at Park|2 must not turn Park into an exact hit.
+    if (
+        left == start
+        and start
+        and first
+        and first.start() == start
+        and re.match(r"\w", text[start - 1])
+    ):
+        left = min(end, first.end())
+    if stop == end and end < len(text) and re.match(r"\w", text[end]):
+        last = SOURCE_TOKEN.match(text[start:end][::-1])
+        if last:
+            stop -= last.end()
+    stop = max(left, stop)
+    return passage_terms(text[left:stop]), Range(left - start, stop - start)
+
+
+def old_passage_index(row):
+    text = row["before"] + row["passage"] + row["after"]
+    start = len(row["before"])
+    first = next((t for t in SOURCE_TOKEN.finditer(text) if t.end() > start), None)
+    return passage_index(text, start, start + len(row["passage"]), first)
 
 
 def indexed_segments(text):
+    # Advance once over the source. Looking back from every left edge can
+    # mis-pair decimals in 1,2,3,4 and is quadratic for long runs of digits.
+    tokens = SOURCE_TOKEN.finditer(text)
+    first = next(tokens, None)
     for part in segments(text):
         start, _, _, passage = part
-        end = start + len(passage)
-        yield *part, *passage_index(passage, text[max(0, start - 1) : start], text[end : end + 1])
+        while first and first.end() <= start:
+            first = next(tokens, None)
+        yield *part, *passage_index(text, start, start + len(passage), first)
 
 
 def embed(texts, task):
@@ -84,9 +111,6 @@ def embed(texts, task):
 
 
 WINDOW_SIZE = 6000
-# The term tokenizer treats underscores and changes between letters and
-# digits as separators, even inside a long technical identifier.
-WORD_RUN = re.compile(r"[^\W\d_]+|\d+")
 
 
 def windows(text):
@@ -99,16 +123,12 @@ def windows(text):
                 boundary = text.rfind(" ", start + WINDOW_SIZE // 2, end)
             if boundary >= 0:
                 end = boundary + 1
-            elif WORD_RUN.fullmatch(text, end - 1, end + 1):
-                # Dense text (e.g. CR-only lines or comma-separated names) can
-                # have no spaces. Move the entire last word to the next window.
-                tail = WORD_RUN.match(text[start:end][::-1])
-                if tail.end() < WINDOW_SIZE:
-                    end -= tail.end()
+            elif token := crossing_token(text, start, end):
+                if token.start() > start:
+                    end = token.start()
                 else:
-                    # A single oversized token has no safe split. Skip its
-                    # features without inventing partial words or losing offsets.
-                    end = WORD_RUN.match(text, start).end()
+                    # Do not index fragments of a single oversized token.
+                    end = SOURCE_TOKEN.match(text, start).end()
                     yield start, end - start, 0, Jsonb({})
                     start = end
                     continue
@@ -117,14 +137,14 @@ def windows(text):
         start = end
 
 
-# substr() uses one-based positions. Read only the two neighbours, never send
-# the whole recording over the wire for every chunk of a long transcript.
+# substr() is one-based. Bound the left context to the passage overlap,
+# even for continuous numeric data. Two following characters cover ".5".
 MISSING_TERMS = """SELECT k.id,k.passage,
-    substr(a.content,k.offset_chars,1) AS before,
-    substr(a.content,k.offset_chars+length(k.passage)+1,1) AS after
+    substr(a.content,k.offset_chars-199,200) AS before,
+    substr(a.content,k.offset_chars+length(k.passage)+1,2) AS after
     FROM chunks k JOIN artifacts a ON a.id=k.artifact_id
     JOIN calls c ON c.id=a.call_id
-    WHERE (k.match_span IS NULL OR k.match_terms IS NULL)"""
+    WHERE (k.match_version<2 OR k.match_span IS NULL OR k.match_terms IS NULL)"""
 
 
 def backfill_passage_terms(db):
@@ -134,11 +154,8 @@ def backfill_passage_terms(db):
     if batch:
         with db.cursor() as cur:
             cur.executemany(
-                "UPDATE chunks SET match_terms=%s,match_span=%s WHERE id=%s",
-                (
-                    (*passage_index(row["passage"], row["before"], row["after"]), row["id"])
-                    for row in batch
-                ),
+                "UPDATE chunks SET match_terms=%s,match_span=%s,match_version=2 WHERE id=%s",
+                ((*old_passage_index(row), row["id"]) for row in batch),
             )
     return len(batch)
 
@@ -206,6 +223,10 @@ def exact_pattern(query):
     # A literal phrase ending in Park must not get the exact bonus for Parks.
     start = r"\m" if query[0].isalnum() else ""
     end = r"\M" if query[-1].isalnum() else ""
+    if query[0].isdigit():
+        start += r"(?<![[:digit:]][.,，．])"
+    if query[-1].isdigit():
+        end += r"(?![.,，．][[:digit:]])"
     return start + re.escape(query.lower()) + end
 
 
@@ -213,10 +234,11 @@ def legacy_matches(db, params):
     """Use the import normalizer until the background worker reaches these rows."""
     # Skip the server-side cursor and its joins once the migration is complete.
     if not db.execute(
-        "SELECT 1 FROM chunks WHERE match_span IS NULL OR match_terms IS NULL LIMIT 1", {}
+        "SELECT 1 FROM chunks WHERE match_version<2 OR match_span IS NULL OR match_terms IS NULL LIMIT 1",
+        {},
     ).fetchone():
         return Jsonb({})
-    wanted = set(params["local_terms"])
+    wanted = set(params["terms"])
     literal = params["q"].lower()
     matches = {}
     # Old arrays may contain extra edge tokens, so use them only as a prefilter.
@@ -229,17 +251,17 @@ def legacy_matches(db, params):
             + FILTERS
             + """
             AND (%(all)s OR c.preferred=a.id)
-            AND (k.match_terms && %(local_terms)s::text[]
+            AND (k.match_terms && %(terms)s::text[]
                 OR strpos(lower(k.passage),lower(%(q)s))>0
-                OR (k.match_terms IS NULL AND (
+                OR ((k.match_version<2 OR k.match_terms IS NULL) AND (
                     NOT EXISTS (SELECT 1 FROM term_windows w WHERE w.artifact_id=k.artifact_id)
                     OR EXISTS (SELECT 1 FROM term_windows w WHERE w.artifact_id=k.artifact_id
-                               AND w.frequencies ?| %(local_terms)s::text[]))))""",
+                               AND w.frequencies ?| %(terms)s::text[]))))""",
             params,
         )
         for row in cur:
             passage = row["passage"]
-            terms, span = passage_index(passage, row["before"], row["after"])
+            terms, span = old_passage_index(row)
             hits = wanted.intersection(terms)
             if hits or literal in passage[span.lower : span.upper].lower():
                 matches[row["id"]] = [span.lower, span.upper, sorted(hits)]
@@ -254,32 +276,36 @@ def search(db, user, req):
         except (ValueError, TypeError, KeyError, httpx.HTTPError):
             pass
     terms = list(dict.fromkeys(normalized_terms(req.query)))[:40]
+    words = SOURCE_TOKEN.findall(req.query)
     params = filters(user, req) | {
         "q": req.query,
         "vector": vector,
         "model": MODEL,
         "all": req.all_versions,
         "terms": terms,
-        "local_terms": [t for t in terms if not t.startswith("literal:")],
         "pattern": exact_pattern(req.query),
+        "first_terms": normalized_terms(words[0]) if words else [],
+        "last_terms": normalized_terms(words[-1]) if words else [],
     }
     params["legacy"] = legacy_matches(db, params)
     rows = db.execute(
         """WITH eligible AS MATERIALIZED (
         SELECT c.id AS call_id,k.id,k.artifact_id AS version,k.offset_chars,
-            k.offset_chars+length(k.passage) AS end_chars,
+            k.offset_chars+length(k.passage) AS end_chars,bounds.span,
             -- A phrase that only looks complete at a cut must lose ties to
             -- an overlapping passage showing the actual word.
             CASE WHEN strpos(lower(k.passage),lower(%(q)s))>0 THEN
                 CASE WHEN lower(substr(k.passage,1+lower(bounds.span),upper(bounds.span)-lower(bounds.span)))
                           ~ %(pattern)s THEN 1
-                     WHEN lower(k.passage) ~ %(pattern)s THEN -1
+                     WHEN lower(k.passage) ~ %(pattern)s THEN
+                         CASE WHEN lower(bounds.span)>0 AND starts_with(lower(k.passage),lower(%(q)s))
+                              THEN -1 ELSE -2 END
                      ELSE 0 END
                 ELSE 0 END AS phrase,
-            CASE WHEN k.match_terms IS NULL OR k.match_span IS NULL THEN ARRAY(
+            CASE WHEN k.match_version<2 OR k.match_terms IS NULL OR k.match_span IS NULL THEN ARRAY(
                 SELECT jsonb_array_elements_text(legacy.hit->2))
-              WHEN k.match_terms && %(local_terms)s::text[] THEN ARRAY(
-                SELECT t FROM unnest(%(local_terms)s::text[]) t WHERE t=ANY(k.match_terms))
+              WHEN k.match_terms && %(terms)s::text[] THEN ARRAY(
+                SELECT t FROM unnest(%(terms)s::text[]) t WHERE t=ANY(k.match_terms))
             END AS local_hits,
             -- Cosine distance is NaN for a zero vector. PostgreSQL sorts NaN
             -- above finite scores, so treat it like a missing embedding.
@@ -289,7 +315,7 @@ def search(db, user, req):
         FROM calls c JOIN artifacts a ON c.id=a.call_id
         JOIN chunks k ON a.id=k.artifact_id
         CROSS JOIN LATERAL (SELECT %(legacy)s::jsonb->(k.id::text) AS hit) legacy
-        CROSS JOIN LATERAL (SELECT CASE WHEN k.match_span IS NOT NULL THEN k.match_span
+        CROSS JOIN LATERAL (SELECT CASE WHEN k.match_version=2 AND k.match_span IS NOT NULL THEN k.match_span
             WHEN legacy.hit IS NOT NULL THEN int4range((legacy.hit->>0)::int,(legacy.hit->>1)::int)
             ELSE 'empty'::int4range END AS span) bounds
         WHERE """
@@ -330,7 +356,7 @@ def search(db, user, req):
             ln(1+(SELECT count(*) FROM eligible)::float/frequency)) AS relevance
         FROM hits GROUP BY id
     ), signals AS MATERIALIZED (
-        SELECT e.call_id,e.id,w.artifact_id,w.relevance AS window_relevance,
+        SELECT e.call_id,e.id,e.span,w.artifact_id,w.relevance AS window_relevance,
             p.relevance AS partial_relevance,e.phrase=1 AS exact,e.phrase<0 AS cut_phrase,
             w.artifact_id IS NOT NULL OR (p.id IS NOT NULL AND NOT EXISTS (
               SELECT 1 FROM term_windows tw WHERE tw.artifact_id=e.version)) AS matched,
@@ -339,13 +365,15 @@ def search(db, user, req):
         LEFT JOIN windows_best w ON e.version=w.artifact_id AND
           e.offset_chars < w.offset_chars+w.length_chars AND
           e.end_chars>w.offset_chars
+        -- The incomplete token is absent from local_hits. A hit for that
+        -- token therefore comes from another occurrence in this passage.
+        WHERE e.phrase>=0 OR e.local_hits && CASE WHEN e.phrase=-1
+            THEN %(first_terms)s::text[] ELSE %(last_terms)s::text[] END
     ), candidates AS (
-        -- Never present a truncated phrase as a quote, even when its
-        -- embedding beats the overlapping chunk containing the whole word.
         SELECT *,max(partial_relevance) OVER (PARTITION BY artifact_id) AS peak,
           max(window_relevance) OVER () AS best_window,
           max(partial_relevance) FILTER (WHERE window_relevance IS NOT NULL) OVER () AS best_local
-        FROM signals WHERE NOT cut_phrase AND (matched OR exact OR similarity>0)
+        FROM signals WHERE matched OR exact OR similarity>0
     ), weighted AS (
         -- Only the strongest local match earns the full BM25 window score.
         -- Keep window-only matches when the two tokenizers disagree.
@@ -360,7 +388,7 @@ def search(db, user, req):
         END AS lexical FROM candidates
     ), best AS (
         -- Combine signals only for the same chunk, then pick a single result per call.
-        SELECT DISTINCT ON (call_id) call_id,id,
+        SELECT DISTINCT ON (call_id) call_id,id,CASE WHEN cut_phrase THEN span END AS trim_span,
           (CASE WHEN exact THEN 1 ELSE 0 END)
             +coalesce(0.8*lexical/nullif(max(lexical) OVER (),0),0)+0.2*similarity AS score
         FROM weighted ORDER BY call_id,exact DESC,score DESC,partial_relevance DESC NULLS LAST,id
@@ -370,13 +398,21 @@ def search(db, user, req):
     SELECT c.id AS call_id,c.source_key AS key,
       coalesce(c.edits->>'title',c.original->>'title') AS title,c.recorded_at,
       k.artifact_id AS version,a.name,a.sha256,k.start_line,k.end_line,k.offset_chars,k.passage,p.score,
-      k.citation_v2,CASE WHEN NOT k.citation_v2 THEN a.content END AS legacy_content
+      k.citation_v2,p.trim_span,
+      CASE WHEN NOT k.citation_v2 THEN a.content END AS legacy_content
     FROM page p JOIN calls c ON c.id=p.call_id JOIN chunks k ON k.id=p.id
     JOIN artifacts a ON a.id=k.artifact_id ORDER BY p.score DESC,p.call_id""",
         params,
     ).fetchall()
     for row in rows:
         content = row.pop("legacy_content")
+        if span := row.pop("trim_span"):
+            # Keep the real match, but do not display the misleading clipped
+            # token. Trimmed characters contain no line breaks.
+            row["offset_chars"] += span.lower
+            passage = row["passage"]
+            row["passage"] = passage[span.lower : span.upper]
+            row["end_line"] -= len(passage.splitlines()) - len(row["passage"].splitlines())
         if not row.pop("citation_v2"):
             # Legacy chunks are resolved lazily without rebuilding any index.
             start = row["offset_chars"]
