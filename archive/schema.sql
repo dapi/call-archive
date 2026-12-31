@@ -77,6 +77,14 @@ CREATE TABLE IF NOT EXISTS term_windows (
     PRIMARY KEY (artifact_id,offset_chars)
 );
 CREATE INDEX IF NOT EXISTS term_windows_lookup ON term_windows USING gin(frequencies);
+-- Older BM25 windows could cut words at 6000 characters. Invalidate only
+-- affected derived indexes as a unit so search uses passage terms until the
+-- worker rebuilds them. Whole-word windows never satisfy this condition.
+DELETE FROM term_windows WHERE artifact_id IN (
+    SELECT w.artifact_id FROM term_windows w JOIN artifacts a ON a.id=w.artifact_id
+    WHERE w.length_chars=6000
+      AND substr(a.content,w.offset_chars+w.length_chars,2) ~ '^([[:alpha:]]{2}|[[:digit:]]{2})$'
+);
 CREATE TABLE IF NOT EXISTS snapshots (
     digest text PRIMARY KEY,
     profile text NOT NULL,
