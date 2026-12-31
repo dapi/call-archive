@@ -298,3 +298,94 @@ def test_regular_rejects_symlinks_and_empty_media_without_writing_catalog(
 def test_status_cannot_claim_coverage_for_one_off_loaders(source):
     with pytest.raises(SystemExit):
         parse(["collection-status", "state.sqlite", source, "--scope", "demo"])
+
+
+def test_duplicate_id_cannot_hide_missing_recording(tmp_path, catalog, regular):
+    day = stamp(date(2026, 3, 15))
+    first = ("a", "first.wav", day)
+    for name in ("first.wav", "second.wav", "other.wav"):
+        (tmp_path / name).write_bytes(b"audio")
+    catalog(first, ("a", "second.wav", day))
+    assert regular()["completed"] == 0
+    assert b"second.wav" not in (tmp_path / "state.sqlite").read_bytes()
+    catalog(first)
+    assert regular()["checked_until"] is None
+    # A different recording with the same timestamp cannot fill the gap.
+    other = ("c", "other.wav", day)
+    catalog(first, other)
+    assert regular()["error"] == "range_unavailable"
+    catalog(first, other, ("b", "second.wav", day))
+    assert regular(expected=0)["completed"] == 3
+
+
+@pytest.mark.parametrize("fix_first", [True, False])
+def test_duplicate_id_can_be_reassigned_across_days(tmp_path, catalog, regular, fix_first):
+    day = stamp(date(2026, 3, 15))
+    for name in ("first.wav", "second.caf"):
+        (tmp_path / name).write_bytes(b"audio")
+    catalog(("a", "first.wav", day), ("a", "second.caf", day + 86400))
+    assert regular()["completed"] == 0
+    catalog(
+        ("b" if fix_first else "a", "first.wav", day),
+        ("a" if fix_first else "b", "second.caf", day + 86400),
+    )
+    assert regular(expected=0)["completed"] == 2
+
+
+@pytest.mark.parametrize(
+    ("second", "extra", "offset"),
+    [("b.wav", True, 1), ("b.caf", False, 1), ("b.caf", False, 86400)],
+)
+def test_partial_recovery_never_binds_or_submits_conflicting_id(
+    tmp_path, catalog, regular, monkeypatch, second, extra, offset
+):
+    day = stamp(date(2026, 3, 15))
+    sent = []
+
+    def capture(client, args, item):
+        (file,) = item["artifacts"]
+        sent.append((item["native_id"], file["_source"].name))
+
+    monkeypatch.setattr("loaders.__main__.submit", capture)
+    for name in ("a.wav", second, "c.wav"):
+        (tmp_path / name).write_bytes(name.encode())
+    first = ("A", "a.wav", day)
+    last = ("A", second, day + offset)
+    unrelated = [("C", "c.wav", day + 2)] if extra else []
+    catalog(first, last)
+    assert regular()["error"] == "range_unavailable"
+    catalog(first, *unrelated)
+    for _ in range(2):
+        status = regular()
+        assert status["error"] == "range_unavailable"
+        assert status["checked_until"] is None
+        assert sent == []
+
+    if extra:
+        # Restoring the original group alone must not erase a new discovery.
+        catalog(("B", "a.wav", day), last)
+        assert regular()["checked_until"] is None
+        assert sent == []
+        assert b"c.wav" not in (tmp_path / "state.sqlite").read_bytes()
+
+    catalog(("B", "a.wav", day), last, *unrelated)
+    assert regular(expected=0)["checked_until"] == "2026-03-31"
+    assert sent == [("B", "a.wav"), ("A", second)] + ([("C", "c.wav")] if extra else [])
+
+
+def test_partial_recovery_detects_new_conflict_with_known_peer(tmp_path, catalog, regular):
+    day = stamp(date(2026, 3, 15))
+    for name in ("a.wav", "b.wav", "c.wav", "peer.wav"):
+        (tmp_path / name).write_bytes(name.encode())
+    first = ("A", "a.wav", day)
+    last = ("A", "b.wav", day + 1)
+    peer = ("D", "peer.wav", day + 2)
+    catalog(first, last, peer)
+    assert regular()["completed"] == 0
+    catalog(first, ("D", "c.wav", day + 3), peer)
+    assert regular()["completed"] == 0
+    restored = [("B", "a.wav", day), last, peer]
+    catalog(*restored)
+    assert regular()["completed"] == 0
+    catalog(*restored, ("C", "c.wav", day + 3))
+    assert regular(expected=0)["completed"] == 4

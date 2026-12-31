@@ -8,7 +8,7 @@
 
 Выберите короткое имя команды. При обычном импорте ключ карточки состоит из имени источника, `--scope` (постоянного псевдонима аккаунта) и `native_id` (ID конкретной записи у поставщика). Для повторяющихся встреч нужен ID события, общий ID комнаты приведёт к склейке встреч. Название, путь к файлу и временная ссылка могут измениться. Смена любого компонента ключа может создать вторую карточку.
 
-В примере одна строка JSONL соответствует одной встрече. Поле `started` содержит время с часовым поясом, `text` — непустую расшифровку. Для каждого поставщика заранее определите, как отличать пустой список от ошибки доступа или неполной страницы.
+В примере одна строка JSONL соответствует одной встрече. Поле `started` содержит строку ISO 8601 с часовым поясом, `text` — непустую расшифровку. Для каждого поставщика заранее определите, как отличать пустой список от ошибки доступа или неполной страницы.
 
 ## 2. Напишите генератор
 
@@ -25,12 +25,15 @@ def load(args, client):
         for line in rows:
             row = json.loads(line)
             native_id = row["id"]
-            if not isinstance(native_id, str) or not native_id.strip() or not row["started"]:
-                raise ValueError("Invalid meeting identity or time")
+            started = row["started"]
+            if not isinstance(native_id, str) or not native_id.strip():
+                raise ValueError("Invalid meeting identity")
+            if not isinstance(started, str) or not started.strip():
+                raise ValueError("Expected an ISO 8601 timestamp")
             yield record(
                 native_id,
                 row.get("title", ""),
-                row["started"],
+                started,
                 [text_file(row["text"])],
             )
 ```
@@ -71,7 +74,15 @@ uv run --frozen python -m loaders demo --scope sandbox /tmp/example/demo.jsonl -
 
 Ожидайте `demo preview 2` и `demo preview 1`. Уберите часовой пояс у второй записи и повторите полный проход. Ожидайте код выхода 1 и `demo: ValueError, completed=1`. Верните исходную строку. В режиме preview архив не меняется, но сетевой модуль может обращаться к поставщику и скачивать файлы.
 
-Для проверки записи используйте отдельный тестовый архив. Укажите `CALL_ARCHIVE_URL` и передайте `CALL_ARCHIVE_TOKEN` с правами `import` и `read` через менеджер секретов. Выполните полный проход дважды с `--apply` и тем же `--scope sandbox`. Оба раза ожидайте `demo verified 2`. По `get_call` проверьте, что ключи `demo/sandbox/evt-1` и `demo/sandbox/evt-2` сохранили прежние ID карточек и вложений. Счётчик показывает число проверенных записей, включая повторы.
+Для проверки записи используйте отдельный тестовый архив. Укажите `CALL_ARCHIVE_URL` и передайте через менеджер секретов `CALL_ARCHIVE_TOKEN` с правами `import` и `read` на проект `sandbox`. Если токен выдан для другого тестового проекта, замените значение `--project` на его имя. Флаг `--scope` задаёт аккаунт источника и не назначает проект. Без `--project` проектный токен получит HTTP 403.
+
+Выполните одну и ту же команду дважды.
+
+```bash
+uv run --frozen python -m loaders demo --scope sandbox --project sandbox /tmp/example/demo.jsonl --apply
+```
+
+Оба раза ожидайте `demo verified 2`. По `get_call` проверьте, что ключи `demo/sandbox/evt-1` и `demo/sandbox/evt-2` сохранили прежние ID карточек и вложений. Счётчик показывает число проверенных записей, включая повторы.
 
 ## 5. Расширьте модуль под поставщика
 
