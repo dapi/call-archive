@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import random
 import statistics
@@ -55,30 +56,53 @@ def transcript(*lines):
     return "".join(FILLER * 8 + line + "\n" + padding for line in lines)
 
 
-# (passage text, semantic topic); axis 0 is irrelevant to every query.
+def vector(axis, similarity=1.0):
+    # Queries use unit vectors on axes 1..9. Axis 0 is orthogonal to every query.
+    values = [0.0] * 1024
+    values[0] = math.sqrt(1 - similarity**2)
+    values[axis] = similarity
+    return json.dumps(values)
+
+
+VECTORS = [vector(i) for i in range(10)]
+
+# (passage text, embedding). The label passage has a slight semantic advantage
+# over the packing answer. Both share a BM25 window.
 GOLD = {
-    "gate": [("Обсудили контроль доступа.", 0), ("Для бригад зелёный коридор открыт.", 1)],
-    "packing": [("На стенде проверили этикетки.", 0), ("На складе проверили упаковку.", 2)],
-    "contact": [("Встречу назначил Антон Щукин.", 3), ("В графике освободилось окно.", 0)],
-    "delay": [
-        ("Назначили дежурного в смену.", 0),
-        ("Ночью мост перекрыли; фура ждала объезда.", 4),
+    "gate": [
+        ("Обсудили контроль доступа.", VECTORS[0]),
+        ("Для бригад зелёный коридор открыт.", VECTORS[1]),
     ],
-    "copies": [("Запасные копии сохранят в кассе.", 5), ("Опись закрыта.", 0)],
-    "route": [("Согласовали схему резервного маршрута через северный мост.", 6)],
+    "packing": [
+        ("На стенде проверили этикетки.", vector(2, 0.21)),
+        ("На складе проверили упаковку.", vector(2, 0.20)),
+    ],
+    "contact": [
+        ("В графике освободилось окно.", VECTORS[0]),
+        ("Встречу назначил Антон Щукин.", VECTORS[3]),
+    ],
+    "delay": [
+        ("Назначили дежурного в смену.", VECTORS[0]),
+        ("Ночью мост перекрыли; фура ждала объезда.", VECTORS[4]),
+    ],
+    "copies": [("Запасные копии сохранят в кассе.", VECTORS[5]), ("Опись закрыта.", VECTORS[0])],
+    "route": [("Согласовали схему резервного маршрута через северный мост.", VECTORS[6])],
     "route-decoy": [
-        ("Листы резервного маршрута перечислены в описи.", 0),
-        ("Пересчитали накладные.", 0),
-        ("Проверили график смен.", 0),
-        ("Возвращаясь к другой теме, объедем сложный участок по дамбе.", 6),
+        ("Листы резервного маршрута перечислены в описи.", VECTORS[0]),
+        ("Пересчитали накладные.", VECTORS[0]),
+        ("Проверили график смен.", VECTORS[0]),
+        ("Возвращаясь к другой теме, объедем сложный участок по дамбе.", VECTORS[6]),
     ],
     "refund": [
-        ("Компенсация обсуждалась после перерыва.", 0),
-        ("Та же компенсация: покупателю полагается частичный возврат из-за задержки курьера.", 7),
+        ("Компенсация обсуждалась после перерыва.", VECTORS[0]),
+        (
+            "Та же компенсация: покупателю полагается частичный возврат из-за задержки курьера.",
+            VECTORS[7],
+        ),
     ],
-    "seal": [("Акт о пломбировке тары подписан.", 8)],
-    "board": [("Кандидатов в состав комиссии по отгрузке утвердили.", 9)],
-    "board-notes": [("Ведомость согласована комиссией по отгрузке.", 9)],
+    "seal": [("Акт о пломбировке тары подписан.", VECTORS[8])],
+    "board": [("Кандидатов в состав комиссии по отгрузке утвердили.", VECTORS[9])],
+    "board-notes": [("Ведомость согласована комиссией по отгрузке.", VECTORS[9])],
 }
 
 BACKGROUND = (
@@ -93,11 +117,6 @@ BACKGROUND = (
 )
 
 
-def vector(axis):
-    return json.dumps([float(i == axis) for i in range(1024)])
-
-
-VECTORS = [vector(i) for i in range(10)]
 USER = Identity(actor="benchmark", token="x" * 32, projects=["demo", "other"])
 
 
@@ -121,16 +140,16 @@ def load(db, size):
         ("wrong-access", ["demo", "private"], GOLD["gate"]),
     ]
     for n in range(size - len(specs)):
-        lines = [(text, 0) for text in rng.sample(BACKGROUND, 4)]
+        lines = [(text, VECTORS[0]) for text in rng.sample(BACKGROUND, 4)]
         specs.append((f"noise-{n}", ["demo" if n % 10 == 0 else "other"], lines))
     for n, (key, projects, parts) in enumerate(specs, 1):
         content = transcript(*(text for text, _ in parts))
         calls.append((n, key, projects, content))
         passages = list(search.segments(content))
         assert len(passages) == len(parts)
-        for i, (part, (text, axis)) in enumerate(zip(passages, parts, strict=True)):
+        for i, (part, (text, embedding)) in enumerate(zip(passages, parts, strict=True)):
             assert [j for j, candidate in enumerate(passages) if text in candidate[-1]] == [i]
-            chunks.append((n, *part, VECTORS[axis]))
+            chunks.append((n, *part, embedding))
         if key != "seal":  # Simulate a text whose lexical index has not caught up yet.
             windows.extend((n, *window) for window in search.windows(content))
     copy_rows(db, "fixture", calls)

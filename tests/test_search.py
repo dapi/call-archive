@@ -6,7 +6,7 @@ import pytest
 from archive import search, store
 from archive.api import app
 from archive.models import Filters, Search
-from scripts.benchmark_search import CASES, USER, VECTORS, load, quality
+from scripts.benchmark_search import CASES, USER, VECTORS, load, quality, vector
 
 
 @pytest.fixture()
@@ -62,6 +62,51 @@ def test_synthetic_retrieval(corpus, monkeypatch, mode):
                     lexical = search.search(db, USER, req)
                 decoy = next(row for row in lexical["results"] if row["key"] == "route-decoy")
                 assert by_key["route-decoy"]["score"] == pytest.approx(decoy["score"])
+
+
+@pytest.mark.parametrize("neighbor,answer", [(0.01, None), (0.21, 0.20)])
+def test_neighbor_cannot_borrow_the_answer_lexical_score(corpus, monkeypatch, neighbor, answer):
+    monkeypatch.setenv("JINA_URL", "mock")
+    monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[2]])
+    with app.state.pool.connection() as db:
+        db.execute(
+            """UPDATE chunks k SET embedding=CASE WHEN k.offset_chars=0
+                THEN %s::vector ELSE %s::vector END
+               FROM calls c WHERE c.preferred=k.artifact_id AND c.source_key='packing'""",
+            (vector(2, neighbor), vector(2, answer) if answer is not None else None),
+        )
+        req = Search(query="проверка упаковки", project="demo")
+        row = search.search(db, USER, req)["results"][0]
+        assert row["key"] == "packing"
+        assert "проверили упаковку" in row["passage"]
+        assert row["score"] == pytest.approx(0.8 + 0.2 * (answer or 0))
+
+
+def test_prefix_match_is_local_to_the_answer(corpus, monkeypatch):
+    # Only the normalized prefix "упако" matches "упаковку".
+    with app.state.pool.connection() as db:
+        req = Search(query="упаковочный", project="demo")
+        for hybrid in (False, True):
+            if hybrid:
+                monkeypatch.setenv("JINA_URL", "mock")
+                monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[2]])
+            rows = search.search(db, USER, req)["results"]
+            row = next(r for r in rows if r["key"] == "packing")
+            assert "проверили упаковку" in row["passage"]
+            assert row["score"] > 0.2
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_transliterated_name_locates_second_passage(corpus, indexed):
+    with app.state.pool.connection() as db:
+        if not indexed:
+            db.execute("DELETE FROM term_windows")
+        for query in ("Anton Shchukin", "Антона Щукина"):
+            req = Search(query=query, project="demo")
+            row = search.search(db, USER, req)["results"][0]
+            assert row["key"] == "contact"
+            assert row["offset_chars"] > 0
+            assert "Антон Щукин" in row["passage"]
 
 
 def test_quality_distinguishes_calls_from_passages():
