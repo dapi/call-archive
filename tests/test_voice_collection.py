@@ -330,3 +330,37 @@ def test_duplicate_id_can_be_reassigned_across_days(tmp_path, catalog, regular, 
         ("a" if fix_first else "b", "second.caf", day + 86400),
     )
     assert regular(expected=0)["completed"] == 2
+
+
+@pytest.mark.parametrize(
+    ("second", "extra", "offset"),
+    [("b.wav", True, 1), ("b.caf", False, 1), ("b.caf", False, 86400)],
+)
+def test_partial_recovery_never_binds_or_submits_conflicting_id(
+    tmp_path, catalog, regular, monkeypatch, second, extra, offset
+):
+    day = stamp(date(2026, 3, 15))
+    sent = []
+
+    def capture(client, args, item):
+        (file,) = item["artifacts"]
+        sent.append((item["native_id"], file["_source"].name))
+
+    monkeypatch.setattr("loaders.__main__.submit", capture)
+    for name in ("a.wav", second, "c.wav"):
+        (tmp_path / name).write_bytes(name.encode())
+    first = ("A", "a.wav", day)
+    last = ("A", second, day + offset)
+    unrelated = [("C", "c.wav", day + 2)] if extra else []
+    catalog(first, last)
+    assert regular()["error"] == "range_unavailable"
+    catalog(first, *unrelated)
+    for _ in range(2):
+        status = regular()
+        assert status["error"] == "range_unavailable"
+        assert status["checked_until"] is None
+        assert sent == []
+
+    catalog(("B", "a.wav", day), last, *unrelated)
+    assert regular(expected=0)["checked_until"] == "2026-03-31"
+    assert sent == [("B", "a.wav"), ("A", second)] + ([("C", "c.wav")] if extra else [])

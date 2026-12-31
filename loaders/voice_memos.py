@@ -94,6 +94,7 @@ def _snapshot(args, remember):
         reported=len(selected),
         anonymous=anonymous,
         peers=ids,
+        require_snapshot_coverage=True,
         candidates=(
             (row["id"], row["recorded_at"].isoformat(), [row["audio"].name], 1) for row in rows
         ),

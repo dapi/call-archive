@@ -152,6 +152,16 @@ def _group(stamp, identifiers, count):
     return (_digest(stamp) if stamp else None, sorted(map(_digest, identifiers)), count)
 
 
+def _candidate(window, native, stamp, ids, size):
+    return (
+        _digest(native),
+        window,
+        _digest(stamp) if stamp else None,
+        set(map(_digest, ids)),
+        size,
+    )
+
+
 def _covered(window, snapshot, candidates):
     # Each row needs its own meeting. Reassign a flexible match if a later
     # row has only one possible UUID. A timestamp also pins a misplaced row
@@ -282,7 +292,22 @@ class Pending:
         peers=(),
         days=(),
         candidates=(),
+        require_snapshot_coverage=False,
     ):
+        snapshot_candidates = (
+            [_candidate(window, *row) for row in candidates] if self.groups else []
+        )
+        if require_snapshot_coverage:
+            # A local catalog is a complete snapshot of this exact replay window.
+            # Until every ambiguous row is accounted for, even a now-unique ID
+            # could belong to the missing sibling. Do not persist its bindings.
+            for bounds, snapshot in self.groups:
+                if bounds == window and (
+                    reported < self.windows.get(window, 0)
+                    or not _covered(window, snapshot, snapshot_candidates)
+                ):
+                    raise RangeUnavailable
+
         # Discovery is durable even if the continuation token or a later page
         # fails validation. Only stage removal of a marker until the run finishes.
         changed_day = False
@@ -331,17 +356,7 @@ class Pending:
                 )
         if changed_day or (window is not None and reported is not None and reported < expected):
             raise RangeUnavailable
-        if self.groups:
-            for native, stamp, ids, size in candidates:
-                self.candidates.append(
-                    (
-                        _digest(native),
-                        window,
-                        _digest(stamp) if stamp else None,
-                        set(map(_digest, ids)),
-                        size,
-                    )
-                )
+        self.candidates.extend(snapshot_candidates)
         for native, size in complete:
             marker = _file_hash(native, "")
             if size < self.expected.get(marker, 0):
