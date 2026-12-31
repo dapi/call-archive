@@ -6,7 +6,7 @@ import pytest
 from archive import search, store
 from archive.api import app
 from archive.models import Filters, Search
-from scripts.benchmark_search import CASES, USER, VECTORS, load, quality, vector
+from scripts.benchmark_search import CASES, GOLD, USER, VECTORS, load, quality, vector
 
 
 @pytest.fixture()
@@ -107,6 +107,98 @@ def test_transliterated_name_locates_second_passage(corpus, indexed):
             assert row["key"] == "contact"
             assert row["offset_chars"] > 0
             assert "Антон Щукин" in row["passage"]
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("name", ["Anton Shchukin", "Anton Schukin"])
+def test_cyrillic_query_locates_latin_name(clients, monkeypatch, hybrid, name):
+    monkeypatch.setitem(
+        GOLD,
+        "contact",
+        [("Антон Петров отменил запись.", VECTORS[0]), (f"Встречу назначил {name}.", VECTORS[3])],
+    )
+    if hybrid:
+        monkeypatch.setenv("JINA_URL", "mock")
+        monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[3]])
+    with app.state.pool.connection() as db:
+        load(db, 30)
+        db.execute(
+            "DELETE FROM term_windows WHERE artifact_id=(SELECT preferred FROM calls WHERE source_key='contact')"
+        )
+        for indexed in (False, True):
+            if indexed:
+                search.index_terms(db)
+            for query in ("Антон Щукин", "Антона Щукина"):
+                req = Search(query=query, project="demo")
+                hit = search.search(db, USER, req)["results"][0]
+                assert hit["key"] == "contact"
+                assert name in hit["passage"]
+                assert hit["score"] == pytest.approx(1 if hybrid else 0.8)
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize(
+    "query,answer,decoy",
+    [
+        (
+            "ветеринара",
+            "Кота отвезли в ветеринарную клинику.",
+            "Поднялся ветер. Сильный ветер повалил дерево.",
+        ),
+        (
+            "парадоксу",
+            "Вывод оказался парадоксальным.",
+            "Парад перенесли. Следующий парад будет в мае.",
+        ),
+    ],
+)
+def test_five_letter_stem_is_not_a_prefix(clients, monkeypatch, hybrid, query, answer, decoy):
+    monkeypatch.setitem(GOLD, "packing", [(answer, vector(2, 0.20)), (decoy, vector(2, 0.19))])
+    monkeypatch.setitem(GOLD, "seal", [(decoy, VECTORS[0])])
+    if hybrid:
+        monkeypatch.setenv("JINA_URL", "mock")
+        monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[2]])
+    with app.state.pool.connection() as db:
+        load(db, 30)
+        req = Search(query=query, project="demo")
+        for indexed in (False, True):
+            if indexed:
+                search.index_terms(db)
+            rows = search.search(db, USER, req)["results"]
+            assert [r["key"] for r in rows] == ["packing"]
+            assert answer in rows[0]["passage"]
+
+
+def test_prefix_preserves_a_longer_match_in_the_same_passage(clients, monkeypatch):
+    text = "Несмотря на ветер, кота отвезли в ветеринарную клинику."
+    monkeypatch.setitem(GOLD, "seal", [(text, VECTORS[0])])
+    with app.state.pool.connection() as db:
+        load(db, 30)
+        for indexed in (False, True):
+            if indexed:
+                search.index_terms(db)
+            req = Search(query="ветеринара", project="demo")
+            (hit,) = search.search(db, USER, req)["results"]
+            assert text in hit["passage"]
+
+
+def test_latin_aliases_use_only_visible_versions(clients, monkeypatch):
+    monkeypatch.setitem(GOLD, "contact", [("Anton Shchukin", VECTORS[3])])
+    monkeypatch.setitem(GOLD, "seal", [("Anton Schukin", VECTORS[3])])
+    with app.state.pool.connection() as db:
+        load(db, 30)
+        req = Search(query="Щукин", project="demo")
+        params = search.filters(USER, req) | {
+            "terms": search.normalized_terms(req.query),
+            "all": False,
+        }
+        assert search.latin_aliases(db, params) == {"shchukin": 1, "schukin": 1}
+        db.execute("UPDATE calls SET projects='{demo,private}' WHERE source_key='contact'")
+        db.execute("UPDATE calls SET projects='{other}' WHERE source_key='seal'")
+        assert search.latin_aliases(db, params) == {}
+        db.execute("UPDATE calls SET projects='{demo}',preferred=NULL WHERE source_key='seal'")
+        assert search.latin_aliases(db, params) == {}
+        assert search.latin_aliases(db, params | {"all": True}) == {"schukin": 1}
 
 
 def test_quality_distinguishes_calls_from_passages():

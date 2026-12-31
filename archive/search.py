@@ -138,6 +138,42 @@ FILTERS = (
 )
 
 
+def latin_aliases(db, params):
+    # Transliteration is many-to-one. Use the actual spellings of matching
+    # words in accessible transcripts instead of guessing a reverse mapping.
+    wanted = {t for t in params["terms"] if t.startswith(("stem:", "prefix:"))}
+    if not wanted:
+        return {}
+    rows = db.execute(
+        """WITH versions AS MATERIALIZED (
+            SELECT a.id FROM calls c JOIN artifacts a ON a.call_id=c.id
+            WHERE """
+        + FILTERS
+        + """ AND (%(all)s OR c.preferred=a.id)
+            AND a.role IN ('transcript','subtitles')
+        ), matching AS MATERIALIZED (
+            SELECT w.frequencies FROM versions v JOIN term_windows w ON w.artifact_id=v.id
+            WHERE w.frequencies ?| %(terms)s::text[]
+        ), pending AS MATERIALIZED (
+            SELECT v.id FROM versions v WHERE NOT EXISTS (
+                SELECT 1 FROM term_windows w WHERE w.artifact_id=v.id)
+        )
+        SELECT substr(t,9) AS word FROM matching m, jsonb_object_keys(m.frequencies) t
+            WHERE left(t,8)='literal:'
+        UNION
+        SELECT token[1] FROM pending v JOIN chunks k ON k.artifact_id=v.id
+            CROSS JOIN LATERAL regexp_matches(lower(k.passage),'[a-z]+','g') token""",
+        params,
+    ).fetchall()
+    aliases = {}
+    for row in rows:
+        word = row["word"]
+        matches = wanted.intersection(normalized_terms(word))
+        if matches:
+            aliases[word] = 1 if any(t.startswith("stem:") for t in matches) else 0.35
+    return aliases
+
+
 def search(db, user, req):
     vector = None
     if os.getenv("JINA_URL"):
@@ -157,6 +193,7 @@ def search(db, user, req):
         "terms": terms,
         "local_query": " ".join([req.query, *aliases]),
     }
+    params["latin"] = Jsonb(latin_aliases(db, params))
     rows = db.execute(
         """WITH eligible AS MATERIALIZED (
         SELECT c.id AS call_id,k.id,k.artifact_id AS version,k.offset_chars,
@@ -197,16 +234,26 @@ def search(db, user, req):
     ), windows_best AS (
         SELECT DISTINCT ON (artifact_id) * FROM scores
         ORDER BY artifact_id,relevance DESC,offset_chars
-    ), terms AS (
-        (SELECT plainto_tsquery('simple',term) AS term, 1.0 AS factor
+    ), spellings AS (
+        (SELECT plainto_tsquery('simple',term) AS term, 1.0::float AS factor
          FROM unnest(tsvector_to_array(to_tsvector('russian',%(local_query)s))) term LIMIT 32)
         UNION ALL
-        SELECT to_tsquery('simple',quote_literal(substr(t,8)) || ':*'), .35
+        SELECT plainto_tsquery('russian',key), value::float FROM jsonb_each_text(%(latin)s)
+    ), terms AS (
+        SELECT term,max(factor) AS factor,NULL::text AS prefix FROM spellings GROUP BY term
+        UNION ALL
+        SELECT to_tsquery('simple',quote_literal(substr(t,8)) || ':*'), .35, substr(t,8)
         FROM unnest(%(terms)s::text[]) t WHERE left(t,7)='prefix:'
     ), hits AS (
-        SELECT e.id, t.factor, ts_rank(k.lexemes,t.term) AS weight,
+        -- :* also matches the bare five-letter stem. Remove only that lexeme,
+        -- keeping longer matches even when both occur in the same passage.
+        SELECT e.id, t.factor,
+            ts_rank(local.words,t.term) AS weight,
             count(*) OVER (PARTITION BY t.term::text) AS frequency
         FROM terms t JOIN chunks k ON k.lexemes @@ t.term JOIN eligible e ON e.id=k.id
+        CROSS JOIN LATERAL (SELECT CASE WHEN t.prefix IS NULL THEN k.lexemes
+            ELSE ts_delete(k.lexemes,t.prefix) END AS words) local
+        WHERE t.prefix IS NULL OR local.words @@ t.term
     ), partial AS (
         SELECT id, sum(factor*ln(1+(SELECT count(*) FROM eligible)::float/frequency)*
             weight/(0.08+weight)) AS relevance FROM hits GROUP BY id
