@@ -182,23 +182,120 @@ def test_prefix_preserves_a_longer_match_in_the_same_passage(clients, monkeypatc
             assert text in hit["passage"]
 
 
-def test_latin_aliases_use_only_visible_versions(clients, monkeypatch):
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize(
+    "query,decoy,answer",
+    [
+        (
+            "Антона Щукина",
+            "Антон Петров (Anton Petrov) отменил запись.",
+            "Встречу назначил Антон Щукин.",
+        ),
+        (
+            "Антона Щукина",
+            "Сергей Щукин (Sergey Shchukin, Sergei Schukin) вышел.",
+            "Встречу назначил Антон Щукин.",
+        ),
+        ("Роберта Парка", "Выступил Robert Parks. Robert Parks вышел.", "Пришёл Robert Park."),
+        ("Robert Park", "Выступил Robert Parks.", "Пришёл Robert Park."),
+    ],
+    ids=["first-name", "surname", "park-cyrillic", "park-latin"],
+)
+def test_spelling_variants_cannot_outvote_the_full_name(
+    clients, monkeypatch, query, decoy, answer, hybrid
+):
+    monkeypatch.setitem(GOLD, "seal", [(decoy, vector(3, 0.21)), (answer, vector(3, 0.20))])
+    monkeypatch.setitem(GOLD, "contact", [("Назначили встречу.", VECTORS[0])])
+    if hybrid:
+        monkeypatch.setenv("JINA_URL", "mock")
+        monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[3]])
+    with app.state.pool.connection() as db:
+        load(db, 30)
+        for indexed in (False, True):
+            if indexed:
+                search.index_terms(db)
+            hit = search.search(db, USER, Search(query=query, project="demo"))["results"][0]
+            assert hit["key"] == "seal"
+            assert answer in hit["passage"]
+
+
+@pytest.mark.parametrize("query", ["Парк", "Park"])
+def test_park_does_not_match_parks_in_a_different_call(clients, monkeypatch, query):
+    monkeypatch.setitem(GOLD, "seal", [("Гость — Joseph Parks.", VECTORS[0])])
+    monkeypatch.setitem(GOLD, "copies", [("Гость — Joseph Park.", VECTORS[0])])
+    with app.state.pool.connection() as db:
+        load(db, 30)
+        for indexed in (False, True):
+            if indexed:
+                search.index_terms(db)
+            rows = search.search(db, USER, Search(query=query, project="demo"))["results"]
+            assert [r["key"] for r in rows] == ["copies"]
+
+
+def test_transliterated_hits_use_only_visible_versions(clients, monkeypatch):
     monkeypatch.setitem(GOLD, "contact", [("Anton Shchukin", VECTORS[3])])
     monkeypatch.setitem(GOLD, "seal", [("Anton Schukin", VECTORS[3])])
     with app.state.pool.connection() as db:
         load(db, 30)
-        req = Search(query="Щукин", project="demo")
-        params = search.filters(USER, req) | {
-            "terms": search.normalized_terms(req.query),
-            "all": False,
-        }
-        assert search.latin_aliases(db, params) == {"shchukin": 1, "schukin": 1}
+
+        def visible(all_versions=False):
+            req = Search(query="Щукин", project="demo", all_versions=all_versions)
+            return {hit["key"] for hit in search.search(db, USER, req)["results"]}
+
+        assert visible() == {"contact", "seal"}
         db.execute("UPDATE calls SET projects='{demo,private}' WHERE source_key='contact'")
         db.execute("UPDATE calls SET projects='{other}' WHERE source_key='seal'")
-        assert search.latin_aliases(db, params) == {}
+        assert visible() == set()
         db.execute("UPDATE calls SET projects='{demo}',preferred=NULL WHERE source_key='seal'")
-        assert search.latin_aliases(db, params) == {}
-        assert search.latin_aliases(db, params | {"all": True}) == {"schukin": 1}
+        assert visible() == set()
+        assert visible(all_versions=True) == {"seal"}
+
+
+def test_import_normalizes_names_once_without_waiting_for_windows(clients, monkeypatch):
+    text = "Антон Петров (Anton Petrov) отменил запись. Выступил Robert Parks."
+    clients(
+        0,
+        "import_call",
+        authority="synthetic",
+        native_id="spelling",
+        operation_id="spelling",
+        projects=["a"],
+        preferred="raw.txt",
+        artifacts=[{"role": "transcript", "name": "raw.txt", "text": text}],
+    ).raise_for_status()
+    with app.state.pool.connection() as db:
+        terms = db.execute("SELECT match_terms FROM chunks").fetchone()["match_terms"]
+        assert terms.count("stem:антон") == 1
+        assert "stem:паркс" in terms and "stem:парк" not in terms
+        db.execute("DELETE FROM term_windows")
+
+        def unavailable(*args):
+            pytest.fail("search must not re-tokenize passages")
+
+        monkeypatch.setattr(search, "passage_terms", unavailable)
+        user = USER.model_copy(update={"projects": ["a"]})
+        assert search.search(db, user, Search(query="Парк"))["results"] == []
+        assert search.search(db, user, Search(query="Паркс"))["results"]
+
+
+def test_legacy_terms_backfill_is_bounded_and_preserves_citations(clients, monkeypatch):
+    monkeypatch.setitem(
+        GOLD, "contact", [("Антон Петров.", VECTORS[0]), ("Anton Shchukin выступил.", VECTORS[3])]
+    )
+    with app.state.pool.connection() as db:
+        load(db, 50)
+        db.execute("UPDATE chunks SET match_terms=NULL")
+        count = db.execute("SELECT count(*) AS n FROM chunks").fetchone()["n"]
+        assert 128 < count < 256
+        req = Search(query="зелёный коридор открыт", project="demo")
+        before = search.search(db, USER, req)["results"]
+        assert before[0]["key"] == "gate"
+        assert search.backfill_passage_terms(db) == 128
+        assert search.backfill_passage_terms(db) == count - 128
+        assert search.backfill_passage_terms(db) == 0
+        assert search.search(db, USER, req)["results"] == before
+        name = Search(query="Антона Щукина", project="demo")
+        assert "Anton Shchukin" in search.search(db, USER, name)["results"][0]["passage"]
 
 
 def test_quality_distinguishes_calls_from_passages():

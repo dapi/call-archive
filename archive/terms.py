@@ -270,3 +270,8 @@ def normalized_terms(text):
             if len(canonical) > 5:
                 result.append("prefix:" + canonical[:5])
     return result
+
+
+def passage_terms(text):
+    """One entry per normalized term, independent of script or repetitions."""
+    return list(dict.fromkeys(t for t in normalized_terms(text) if not t.startswith("literal:")))

@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import time
 from collections import Counter
 
@@ -8,7 +9,7 @@ import httpx
 from psycopg.types.json import Jsonb
 
 from .lines import covering_lines, line_ends
-from .terms import normalized_terms, transliterate
+from .terms import normalized_terms, passage_terms
 
 MODEL = "jina-embeddings-v5-text-small-retrieval-mlx"
 
@@ -79,6 +80,20 @@ def windows(text):
         start = end
 
 
+def backfill_passage_terms(db):
+    # Bound lock duration and memory even for long transcripts. Empty arrays
+    # are complete, so a passage containing only stop words is processed once.
+    batch = db.execute("""SELECT id,passage FROM chunks WHERE match_terms IS NULL
+        ORDER BY id LIMIT 128 FOR UPDATE SKIP LOCKED""").fetchall()
+    if batch:
+        with db.cursor() as cur:
+            cur.executemany(
+                "UPDATE chunks SET match_terms=%s WHERE id=%s",
+                ((passage_terms(row["passage"]), row["id"]) for row in batch),
+            )
+    return len(batch)
+
+
 def index_terms(db):
     # Keep lexical indexing independent of the ML runtime and its backlog.
     batch = db.execute("""SELECT a.id,a.content FROM artifacts a JOIN calls c ON a.call_id=c.id
@@ -138,40 +153,11 @@ FILTERS = (
 )
 
 
-def latin_aliases(db, params):
-    # Transliteration is many-to-one. Use the actual spellings of matching
-    # words in accessible transcripts instead of guessing a reverse mapping.
-    wanted = {t for t in params["terms"] if t.startswith(("stem:", "prefix:"))}
-    if not wanted:
-        return {}
-    rows = db.execute(
-        """WITH versions AS MATERIALIZED (
-            SELECT a.id FROM calls c JOIN artifacts a ON a.call_id=c.id
-            WHERE """
-        + FILTERS
-        + """ AND (%(all)s OR c.preferred=a.id)
-            AND a.role IN ('transcript','subtitles')
-        ), matching AS MATERIALIZED (
-            SELECT w.frequencies FROM versions v JOIN term_windows w ON w.artifact_id=v.id
-            WHERE w.frequencies ?| %(terms)s::text[]
-        ), pending AS MATERIALIZED (
-            SELECT v.id FROM versions v WHERE NOT EXISTS (
-                SELECT 1 FROM term_windows w WHERE w.artifact_id=v.id)
-        )
-        SELECT substr(t,9) AS word FROM matching m, jsonb_object_keys(m.frequencies) t
-            WHERE left(t,8)='literal:'
-        UNION
-        SELECT token[1] FROM pending v JOIN chunks k ON k.artifact_id=v.id
-            CROSS JOIN LATERAL regexp_matches(lower(k.passage),'[a-z]+','g') token""",
-        params,
-    ).fetchall()
-    aliases = {}
-    for row in rows:
-        word = row["word"]
-        matches = wanted.intersection(normalized_terms(word))
-        if matches:
-            aliases[word] = 1 if any(t.startswith("stem:") for t in matches) else 0.35
-    return aliases
+def exact_pattern(query):
+    # A literal phrase ending in Park must not get the exact bonus for Parks.
+    start = r"\m" if query[0].isalnum() else ""
+    end = r"\M" if query[-1].isalnum() else ""
+    return start + re.escape(query.lower()) + end
 
 
 def search(db, user, req):
@@ -182,23 +168,29 @@ def search(db, user, req):
         except (ValueError, TypeError, KeyError, httpx.HTTPError):
             pass
     terms = list(dict.fromkeys(normalized_terms(req.query)))[:40]
-    # Keep Latin spellings and use the same Cyrillic expansion as the BM25 index
-    # when locating the matching passage inside a window.
-    aliases = [transliterate(t.removeprefix("literal:")) for t in terms if t.startswith("literal:")]
     params = filters(user, req) | {
         "q": req.query,
         "vector": vector,
         "model": MODEL,
         "all": req.all_versions,
         "terms": terms,
-        "local_query": " ".join([req.query, *aliases]),
+        "local_terms": [t for t in terms if not t.startswith("literal:")],
+        "pattern": exact_pattern(req.query),
     }
-    params["latin"] = Jsonb(latin_aliases(db, params))
     rows = db.execute(
         """WITH eligible AS MATERIALIZED (
         SELECT c.id AS call_id,k.id,k.artifact_id AS version,k.offset_chars,
             k.offset_chars+length(k.passage) AS end_chars,
-            strpos(lower(k.passage),lower(%(q)s))>0 AS exact,
+            CASE WHEN strpos(lower(k.passage),lower(%(q)s))>0
+                THEN lower(k.passage) ~ %(pattern)s ELSE false END AS exact,
+            -- Imported passages already have canonical terms, even if the
+            -- window worker is behind. Use existing Russian lexemes during backfill.
+            CASE WHEN k.match_terms IS NULL THEN ARRAY(
+                SELECT t FROM unnest(%(local_terms)s::text[]) t
+                WHERE left(t,5)='stem:' AND substr(t,6)=ANY(tsvector_to_array(k.lexemes)))
+              WHEN k.match_terms && %(local_terms)s::text[] THEN ARRAY(
+                SELECT t FROM unnest(%(local_terms)s::text[]) t WHERE t=ANY(k.match_terms))
+            END AS local_hits,
             -- Cosine distance is NaN for a zero vector. PostgreSQL sorts NaN
             -- above finite scores, so treat it like a missing embedding.
             CASE WHEN %(vector)s::vector IS NOT NULL AND k.model=%(model)s
@@ -234,29 +226,15 @@ def search(db, user, req):
     ), windows_best AS (
         SELECT DISTINCT ON (artifact_id) * FROM scores
         ORDER BY artifact_id,relevance DESC,offset_chars
-    ), spellings AS (
-        (SELECT plainto_tsquery('simple',term) AS term, 1.0::float AS factor
-         FROM unnest(tsvector_to_array(to_tsvector('russian',%(local_query)s))) term LIMIT 32)
-        UNION ALL
-        SELECT plainto_tsquery('russian',key), value::float FROM jsonb_each_text(%(latin)s)
-    ), terms AS (
-        SELECT term,max(factor) AS factor,NULL::text AS prefix FROM spellings GROUP BY term
-        UNION ALL
-        SELECT to_tsquery('simple',quote_literal(substr(t,8)) || ':*'), .35, substr(t,8)
-        FROM unnest(%(terms)s::text[]) t WHERE left(t,7)='prefix:'
     ), hits AS (
-        -- :* also matches the bare five-letter stem. Remove only that lexeme,
-        -- keeping longer matches even when both occur in the same passage.
-        SELECT e.id, t.factor,
-            ts_rank(local.words,t.term) AS weight,
-            count(*) OVER (PARTITION BY t.term::text) AS frequency
-        FROM terms t JOIN chunks k ON k.lexemes @@ t.term JOIN eligible e ON e.id=k.id
-        CROSS JOIN LATERAL (SELECT CASE WHEN t.prefix IS NULL THEN k.lexemes
-            ELSE ts_delete(k.lexemes,t.prefix) END AS words) local
-        WHERE t.prefix IS NULL OR local.words @@ t.term
+        -- Count each canonical spelling once per passage, including when a
+        -- speaker is named in both alphabets. No English stemming of names.
+        SELECT e.id,term,count(*) OVER (PARTITION BY term) AS frequency
+        FROM eligible e CROSS JOIN LATERAL unnest(e.local_hits) term
     ), partial AS (
-        SELECT id, sum(factor*ln(1+(SELECT count(*) FROM eligible)::float/frequency)*
-            weight/(0.08+weight)) AS relevance FROM hits GROUP BY id
+        SELECT id,sum((CASE WHEN left(term,7)='prefix:' THEN .35 ELSE 1 END) *
+            ln(1+(SELECT count(*) FROM eligible)::float/frequency)) AS relevance
+        FROM hits GROUP BY id
     ), signals AS MATERIALIZED (
         SELECT e.call_id,e.id,w.artifact_id,w.relevance AS window_relevance,
             p.relevance AS partial_relevance,e.exact,
