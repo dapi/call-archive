@@ -64,7 +64,7 @@ async def lifespan(app):
             db.execute("SELECT pg_advisory_xact_lock(967115)")
             db.execute(Path(__file__).with_name("schema.sql").read_text())
         app.state.pool = pool
-        workers = [search.index_terms]
+        workers = [search.index_terms, search.backfill_passage_terms]
         if os.getenv("JINA_URL"):
             workers.append(search.index_batch)
         threads = [
