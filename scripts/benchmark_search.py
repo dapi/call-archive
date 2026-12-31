@@ -185,14 +185,13 @@ class Explain:
 
     def __init__(self, db):
         self.db = db
-        self.plan = None
+        self.plan = []
 
     def execute(self, statement, params):
-        self.plan = self.db.execute("EXPLAIN (ANALYZE, BUFFERS) " + statement, params).fetchall()
-        return self
-
-    def fetchall(self):
-        return []
+        plan = self.db.execute("EXPLAIN (ANALYZE, BUFFERS) " + statement, params).fetchall()
+        self.plan.extend(plan)
+        # Later statements may need the actual results of earlier lookups.
+        return self.db.execute(statement, params)
 
 
 def quality(cases, results, k):
