@@ -8,7 +8,7 @@ import httpx
 from psycopg.types.json import Jsonb
 
 from .lines import covering_lines, line_ends
-from .terms import normalized_terms
+from .terms import normalized_terms, transliterate
 
 MODEL = "jina-embeddings-v5-text-small-retrieval-mlx"
 
@@ -130,7 +130,7 @@ ACCESS = "(%(personal)s OR (cardinality(c.projects)>0 AND c.projects <@ %(projec
 FILTERS = (
     ACCESS
     + """
-  AND (%(project)s::text IS NULL OR %(project)s=ANY(c.projects))
+  AND (%(project)s::text IS NULL OR c.projects @> ARRAY[%(project)s::text])
   AND (%(source)s::text IS NULL OR c.authority=%(source)s)
   AND (%(since)s::timestamptz IS NULL OR c.recorded_at >= %(since)s)
   AND (%(until)s::timestamptz IS NULL OR c.recorded_at < %(until)s)
@@ -145,19 +145,28 @@ def search(db, user, req):
             vector = embed([req.query], "query")[0]
         except (ValueError, TypeError, KeyError, httpx.HTTPError):
             pass
+    terms = list(dict.fromkeys(normalized_terms(req.query)))[:40]
+    # Keep Latin spellings and use the same Cyrillic expansion as the BM25 index
+    # when locating the matching passage inside a window.
+    aliases = [transliterate(t.removeprefix("literal:")) for t in terms if t.startswith("literal:")]
     params = filters(user, req) | {
         "q": req.query,
         "vector": vector,
         "model": MODEL,
         "all": req.all_versions,
-        "terms": list(dict.fromkeys(normalized_terms(req.query)))[:40],
+        "terms": terms,
+        "local_query": " ".join([req.query, *aliases]),
     }
     rows = db.execute(
         """WITH eligible AS MATERIALIZED (
-        SELECT c.id AS call_id,c.source_key AS key, c.recorded_at,
-            coalesce(c.edits->>'title',c.original->>'title') AS title,
-            a.name, a.sha256, k.id,k.artifact_id AS version,k.offset_chars,k.passage,
-            k.start_line,k.end_line,k.citation_v2,k.lexemes,k.embedding,k.model
+        SELECT c.id AS call_id,k.id,k.artifact_id AS version,k.offset_chars,
+            k.offset_chars+length(k.passage) AS end_chars,
+            strpos(lower(k.passage),lower(%(q)s))>0 AS exact,
+            -- Cosine distance is NaN for a zero vector. PostgreSQL sorts NaN
+            -- above finite scores, so treat it like a missing embedding.
+            CASE WHEN %(vector)s::vector IS NOT NULL AND k.model=%(model)s
+              THEN greatest(0,1-nullif(k.embedding <=> %(vector)s::vector,'NaN'::float))
+              ELSE 0 END AS similarity
         FROM calls c JOIN artifacts a ON c.id=a.call_id
         JOIN chunks k ON a.id=k.artifact_id
         WHERE """
@@ -169,8 +178,7 @@ def search(db, user, req):
         SELECT count(*) AS n, greatest(avg(length_terms),1) AS average
         FROM term_windows w JOIN corpus t ON t.version=w.artifact_id
     ), matches AS MATERIALIZED (
-        SELECT w.artifact_id,w.offset_chars,w.length_chars,w.length_terms,
-          w.frequencies || '{}'::jsonb AS freq
+        SELECT w.artifact_id,w.offset_chars,w.length_chars,w.length_terms,w.frequencies AS freq
         FROM term_windows w JOIN corpus t ON t.version=w.artifact_id
         WHERE w.frequencies ?| %(terms)s::text[]
     ), occurrences AS MATERIALIZED (
@@ -190,47 +198,54 @@ def search(db, user, req):
         SELECT DISTINCT ON (artifact_id) * FROM scores
         ORDER BY artifact_id,relevance DESC,offset_chars
     ), terms AS (
-        SELECT plainto_tsquery('simple',term) AS term
-        FROM unnest(tsvector_to_array(to_tsvector('russian',%(q)s))) term LIMIT 32
+        (SELECT plainto_tsquery('simple',term) AS term, 1.0 AS factor
+         FROM unnest(tsvector_to_array(to_tsvector('russian',%(local_query)s))) term LIMIT 32)
+        UNION ALL
+        SELECT to_tsquery('simple',quote_literal(substr(t,8)) || ':*'), .35
+        FROM unnest(%(terms)s::text[]) t WHERE left(t,7)='prefix:'
     ), hits AS (
-        SELECT e.id, ts_rank(e.lexemes,t.term) AS weight,
+        SELECT e.id, t.factor, ts_rank(k.lexemes,t.term) AS weight,
             count(*) OVER (PARTITION BY t.term::text) AS frequency
-        FROM eligible e JOIN terms t ON e.lexemes @@ t.term
+        FROM terms t JOIN chunks k ON k.lexemes @@ t.term JOIN eligible e ON e.id=k.id
     ), partial AS (
-        SELECT id, sum(ln(1+(SELECT count(*) FROM eligible)::float/frequency)*
+        SELECT id, sum(factor*ln(1+(SELECT count(*) FROM eligible)::float/frequency)*
             weight/(0.08+weight)) AS relevance FROM hits GROUP BY id
-    ), lexical_best AS (
-        SELECT DISTINCT ON (e.call_id) e.call_id,e.id,coalesce(w.relevance,p.relevance) AS relevance,
-            strpos(lower(e.passage),lower(%(q)s))>0 AS exact
-        FROM eligible e LEFT JOIN partial p USING(id)
+    ), signals AS MATERIALIZED (
+        SELECT e.call_id,e.id,w.artifact_id,w.relevance AS window_relevance,
+            p.relevance AS partial_relevance,e.exact,
+            w.artifact_id IS NOT NULL OR (p.id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM term_windows tw WHERE tw.artifact_id=e.version)) AS matched,
+            e.similarity
+        FROM eligible e LEFT JOIN partial p ON p.id=e.id
         LEFT JOIN windows_best w ON e.version=w.artifact_id AND
           e.offset_chars < w.offset_chars+w.length_chars AND
-          e.offset_chars+length(e.passage)>w.offset_chars
-        WHERE w.artifact_id IS NOT NULL OR (p.id IS NOT NULL AND NOT EXISTS (
-          SELECT 1 FROM term_windows tw WHERE tw.artifact_id=e.version))
-          OR strpos(lower(e.passage),lower(%(q)s))>0
-        ORDER BY e.call_id,exact DESC,coalesce(w.relevance,p.relevance) DESC NULLS LAST,p.relevance DESC NULLS LAST,e.id
-    ), fulltext AS (
-        SELECT *,relevance/nullif(max(relevance) OVER (),0) AS scaled
-        FROM lexical_best
-    ), vector_best AS (
-        SELECT DISTINCT ON (call_id) call_id,id,embedding <=> %(vector)s::vector AS distance
-        FROM eligible WHERE %(vector)s::vector IS NOT NULL AND embedding IS NOT NULL AND model=%(model)s
-        ORDER BY call_id,distance,id
-    ), ranked AS (
-        SELECT e.call_id,e.key,e.title,e.recorded_at,e.version,e.name,e.sha256,e.offset_chars,e.passage,
-         e.start_line,e.end_line,e.citation_v2,
-         (CASE WHEN f.exact THEN 1 ELSE 0 END)+
-         -- Equal passages deserve equal semantic weight, independent of insertion order.
-         coalesce(0.8*f.scaled,0)+0.2*greatest(0,1-s.distance) AS score
-        FROM fulltext f FULL JOIN vector_best s USING(call_id)
-        JOIN eligible e ON e.id=CASE WHEN f.exact OR s.id IS NULL OR f.scaled IS NOT NULL
-              THEN f.id ELSE s.id END
+          e.end_chars>w.offset_chars
+    ), candidates AS (
+        SELECT *,max(partial_relevance) OVER (PARTITION BY artifact_id) AS peak
+        FROM signals WHERE matched OR exact OR similarity>0
+    ), weighted AS (
+        -- Only the strongest local match earns the full BM25 window score.
+        -- Keep window-only matches when the two tokenizers disagree.
+        SELECT *,CASE
+          WHEN window_relevance IS NOT NULL AND peak > 0
+            THEN window_relevance * (coalesce(partial_relevance,0) / peak)
+          WHEN matched OR exact THEN coalesce(window_relevance,partial_relevance)
+        END AS lexical FROM candidates
+    ), best AS (
+        -- Combine signals only for the same chunk, then pick a single result per call.
+        SELECT DISTINCT ON (call_id) call_id,id,
+          (CASE WHEN exact THEN 1 ELSE 0 END)
+            +coalesce(0.8*lexical/nullif(max(lexical) OVER (),0),0)+0.2*similarity AS score
+        FROM weighted ORDER BY call_id,exact DESC,score DESC,partial_relevance DESC NULLS LAST,id
+    ), page AS MATERIALIZED (
+        SELECT * FROM best ORDER BY score DESC,call_id LIMIT %(limit)s OFFSET %(skip)s
     )
-    SELECT page.*, CASE WHEN NOT page.citation_v2 THEN a.content END AS legacy_content FROM (
-        SELECT * FROM ranked ORDER BY score DESC,call_id LIMIT %(limit)s OFFSET %(skip)s
-    ) page LEFT JOIN artifacts a ON NOT page.citation_v2 AND a.id=page.version
-    ORDER BY page.score DESC,page.call_id""",
+    SELECT c.id AS call_id,c.source_key AS key,
+      coalesce(c.edits->>'title',c.original->>'title') AS title,c.recorded_at,
+      k.artifact_id AS version,a.name,a.sha256,k.start_line,k.end_line,k.offset_chars,k.passage,p.score,
+      k.citation_v2,CASE WHEN NOT k.citation_v2 THEN a.content END AS legacy_content
+    FROM page p JOIN calls c ON c.id=p.call_id JOIN chunks k ON k.id=p.id
+    JOIN artifacts a ON a.id=k.artifact_id ORDER BY p.score DESC,p.call_id""",
         params,
     ).fetchall()
     for row in rows:

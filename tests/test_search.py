@@ -1,0 +1,233 @@
+import json
+
+import httpx
+import pytest
+
+from archive import search, store
+from archive.api import app
+from archive.models import Filters, Search
+from scripts.benchmark_search import CASES, USER, VECTORS, load, quality, vector
+
+
+@pytest.fixture()
+def corpus(clients):
+    # The shared fixture truncates actual test data on entry; never use a non-test database.
+    # load() uses deterministic IDs so tests can check the selected passage separately.
+    with app.state.pool.connection() as db:
+        load(db, 30)
+    return clients
+
+
+@pytest.mark.parametrize("mode", ["lexical", "hybrid", "unavailable", "empty"])
+def test_synthetic_retrieval(corpus, monkeypatch, mode):
+    if mode != "lexical":
+        monkeypatch.setenv("JINA_URL", "mock")
+    if mode == "unavailable":
+
+        def unavailable(*args):
+            raise httpx.ConnectError("synthetic embedding service down")
+
+        monkeypatch.setattr(search, "embed", unavailable)
+    with app.state.pool.connection() as db:
+        if mode == "empty":
+            db.execute("UPDATE chunks SET embedding=NULL")
+        for case in CASES:
+            if mode in {"hybrid", "empty"}:
+                monkeypatch.setattr(search, "embed", lambda *_, axis=case.axis: [VECTORS[axis]])
+            req = Search(query=case.query, project="demo", limit=5)
+            result = search.search(db, USER, req)
+            hybrid = mode == "hybrid"
+            assert result["mode"] == ("hybrid" if hybrid or mode == "empty" else "lexical")
+            by_key = {row["key"]: row for row in result["results"]}
+            assert not {"wrong-project", "wrong-access"} & by_key.keys()
+            assert len(by_key) == len(result["results"])
+            if case.category == "paraphrase" and not hybrid:
+                assert not by_key
+                continue
+            assert case.relevant.keys() <= by_key.keys()
+            if hybrid:
+                top = result["results"][0]
+                assert top["key"] in case.relevant
+                assert case.relevant[top["key"]] in top["passage"], case.query
+            for key, marker in case.relevant.items():
+                if case.category != "mixed" or hybrid:
+                    assert marker in by_key[key]["passage"], case.query
+            if case.category == "cross-passage" and hybrid:
+                assert by_key["route"]["score"] == pytest.approx(1.0)
+                # The route-decoy's best semantic passage is outside the matching lexical
+                # window, so it cannot increase the score of the returned lexical passage.
+                assert by_key["route-decoy"]["offset_chars"] == 0
+                with monkeypatch.context() as patch:
+                    patch.delenv("JINA_URL")
+                    lexical = search.search(db, USER, req)
+                decoy = next(row for row in lexical["results"] if row["key"] == "route-decoy")
+                assert by_key["route-decoy"]["score"] == pytest.approx(decoy["score"])
+
+
+@pytest.mark.parametrize("neighbor,answer", [(0.01, None), (0.21, 0.20)])
+def test_neighbor_cannot_borrow_the_answer_lexical_score(corpus, monkeypatch, neighbor, answer):
+    monkeypatch.setenv("JINA_URL", "mock")
+    monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[2]])
+    with app.state.pool.connection() as db:
+        db.execute(
+            """UPDATE chunks k SET embedding=CASE WHEN k.offset_chars=0
+                THEN %s::vector ELSE %s::vector END
+               FROM calls c WHERE c.preferred=k.artifact_id AND c.source_key='packing'""",
+            (vector(2, neighbor), vector(2, answer) if answer is not None else None),
+        )
+        req = Search(query="проверка упаковки", project="demo")
+        row = search.search(db, USER, req)["results"][0]
+        assert row["key"] == "packing"
+        assert "проверили упаковку" in row["passage"]
+        assert row["score"] == pytest.approx(0.8 + 0.2 * (answer or 0))
+
+
+def test_prefix_match_is_local_to_the_answer(corpus, monkeypatch):
+    # Only the normalized prefix "упако" matches "упаковку".
+    with app.state.pool.connection() as db:
+        req = Search(query="упаковочный", project="demo")
+        for hybrid in (False, True):
+            if hybrid:
+                monkeypatch.setenv("JINA_URL", "mock")
+                monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[2]])
+            rows = search.search(db, USER, req)["results"]
+            row = next(r for r in rows if r["key"] == "packing")
+            assert "проверили упаковку" in row["passage"]
+            assert row["score"] > 0.2
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_transliterated_name_locates_second_passage(corpus, indexed):
+    with app.state.pool.connection() as db:
+        if not indexed:
+            db.execute("DELETE FROM term_windows")
+        for query in ("Anton Shchukin", "Антона Щукина"):
+            req = Search(query=query, project="demo")
+            row = search.search(db, USER, req)["results"][0]
+            assert row["key"] == "contact"
+            assert row["offset_chars"] > 0
+            assert "Антон Щукин" in row["passage"]
+
+
+def test_quality_distinguishes_calls_from_passages():
+    case = next(c for c in CASES if c.category == "multiple-calls")
+    rows = [
+        {"key": "board", "passage": "не тот фрагмент"},
+        {"key": "board-notes", "passage": case.relevant["board-notes"]},
+    ]
+    assert quality([case], [rows], 1) == {
+        "call_recall@1": 0.5,
+        "passage_recall@1": 0,
+        "passage_hit@1": 0,
+    }
+    assert quality([case], [rows], 5) == {
+        "call_recall@5": 1,
+        "passage_recall@5": 0.5,
+        "passage_hit@5": 1,
+    }
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_filters_and_paging_are_applied_before_ranking(corpus, monkeypatch, hybrid):
+    if hybrid:
+        monkeypatch.setenv("JINA_URL", "mock")
+        monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[1]])
+    with app.state.pool.connection() as db:
+
+        def keys(user=USER, **filters):
+            req = Search(query="зелёный коридор открыт", **filters)
+            return [r["key"] for r in search.search(db, user, req)["results"]]
+
+        assert keys() == ["gate", "wrong-project"]
+        assert keys(limit=1, offset=1) == ["wrong-project"]
+        assert keys(project="other") == ["wrong-project"]
+        assert keys(project="demo") == ["gate"]
+        assert keys(project="private") == []
+        assert keys(USER.model_copy(update={"projects": []})) == []
+        assert keys(USER.model_copy(update={"personal": True}), project="demo") == [
+            "gate",
+            "wrong-access",
+        ]
+        db.execute("UPDATE calls SET recorded_at='2026-02-01T00:00:00Z' WHERE source_key='gate'")
+        assert keys(project="demo", source="other") == []
+        assert keys(project="demo", source="synthetic", since="2026-02-01T00:00:00Z") == ["gate"]
+        assert keys(project="demo", until="2026-02-01T00:00:00Z") == []
+
+
+def test_list_and_search_share_project_access_rules(corpus):
+    with app.state.pool.connection() as db:
+        # Listing also needs a card title, which is optional in the search fixture.
+        db.execute("UPDATE calls SET original=jsonb_build_object('title', source_key)")
+        for project in ("demo", "other", "private", None):
+            listed = store.list_calls(db, USER, Filters(project=project, limit=100))
+            rows = search.search(db, USER, Search(project=project, query="Секретарь", limit=100))
+            assert {r["key"] for r in rows["results"]} == {c["key"] for c in listed["calls"]}
+            assert listed["total"] == len(rows["results"])
+
+
+@pytest.mark.parametrize("kind", ["zero", "zero-query", "missing", "other-model", "unavailable"])
+def test_embedding_fallback_preserves_lexical_results(corpus, monkeypatch, kind):
+    with app.state.pool.connection() as db:
+        request = Search(query="резервный маршрут", project="demo")
+        expected = search.search(db, USER, request)["results"]
+        if kind == "zero":
+            db.execute("UPDATE chunks SET embedding=array_fill(0,ARRAY[1024])::vector")
+        elif kind == "missing":
+            db.execute("UPDATE chunks SET embedding=NULL")
+        elif kind == "other-model":
+            db.execute("UPDATE chunks SET model='unrelated'")
+        monkeypatch.setenv("JINA_URL", "mock")
+
+        def embed(*args):
+            if kind == "unavailable":
+                raise httpx.ReadTimeout("synthetic timeout")
+            if kind == "zero-query":
+                return [json.dumps([0] * 1024)]
+            return [VECTORS[6]]
+
+        monkeypatch.setattr(search, "embed", embed)
+        assert search.search(db, USER, request)["results"] == expected
+
+
+def test_exact_hit_does_not_borrow_a_different_versions_embedding(clients, monkeypatch):
+    query = "ламповый индикатор"
+
+    def ingest(operation, text):
+        clients(
+            0,
+            "import_call",
+            authority="synthetic",
+            native_id="versions",
+            operation_id=operation,
+            projects=["a"],
+            preferred="raw.txt",
+            artifacts=[{"role": "transcript", "name": "raw.txt", "text": text}],
+        ).raise_for_status()
+
+    ingest("old", "В запасе ламповый индикатор.")
+    ingest("current", "Другая редакция.")
+    with app.state.pool.connection() as db:
+        assert search.index_terms(db) == 2
+        db.execute(
+            """UPDATE chunks SET model=%s, embedding=%s::vector
+               WHERE passage='Другая редакция.'""",
+            (search.MODEL, VECTORS[1]),
+        )
+
+    def hits(all_versions):
+        return (
+            clients(1, "search_calls", query=query, all_versions=all_versions)
+            .raise_for_status()
+            .json()["results"]
+        )
+
+    assert hits(False) == []
+    (exact,) = hits(True)
+    monkeypatch.setenv("JINA_URL", "mock")
+    monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[1]])
+    (preferred,) = hits(False)
+    assert preferred["score"] == pytest.approx(0.2)
+    assert preferred["version"] != exact["version"]
+    assert hits(True) == [exact]
+    quote = clients(1, "read_transcript", key=exact["uri"]).raise_for_status().json()
+    assert quote["text"] == exact["passage"] and query in quote["text"]
