@@ -70,6 +70,8 @@ uv run --frozen call-archive import zoom --scope team --limit 5
 
 Поддерживаются Zoom, Krisp, MyMeet, Telegram, Диктофон Apple, локальные файлы и подготовленные выгрузки YouTube. [Настройка каждого источника и примеры команд](loaders/README.md).
 
+[Как добавить новый источник](loaders/adding-source.md) · [Инструкция для агента](loaders/AGENTS.md)
+
 Например, для проверки последних облачных записей Zoom настройте доступ по инструкции выше и запустите в корне проекта с установленным uv.
 
 ```bash
