@@ -8,7 +8,7 @@ import httpx
 from psycopg.types.json import Jsonb
 
 from .lines import covering_lines, line_ends
-from .terms import normalized_terms
+from .terms import normalized_terms, transliterate
 
 MODEL = "jina-embeddings-v5-text-small-retrieval-mlx"
 
@@ -145,12 +145,17 @@ def search(db, user, req):
             vector = embed([req.query], "query")[0]
         except (ValueError, TypeError, KeyError, httpx.HTTPError):
             pass
+    terms = list(dict.fromkeys(normalized_terms(req.query)))[:40]
+    # Keep Latin spellings and use the same Cyrillic expansion as the BM25 index
+    # when locating the matching passage inside a window.
+    aliases = [transliterate(t.removeprefix("literal:")) for t in terms if t.startswith("literal:")]
     params = filters(user, req) | {
         "q": req.query,
         "vector": vector,
         "model": MODEL,
         "all": req.all_versions,
-        "terms": list(dict.fromkeys(normalized_terms(req.query)))[:40],
+        "terms": terms,
+        "local_query": " ".join([req.query, *aliases]),
     }
     rows = db.execute(
         """WITH eligible AS MATERIALIZED (
@@ -193,17 +198,20 @@ def search(db, user, req):
         SELECT DISTINCT ON (artifact_id) * FROM scores
         ORDER BY artifact_id,relevance DESC,offset_chars
     ), terms AS (
-        SELECT plainto_tsquery('simple',term) AS term
-        FROM unnest(tsvector_to_array(to_tsvector('russian',%(q)s))) term LIMIT 32
+        (SELECT plainto_tsquery('simple',term) AS term, 1.0 AS factor
+         FROM unnest(tsvector_to_array(to_tsvector('russian',%(local_query)s))) term LIMIT 32)
+        UNION ALL
+        SELECT to_tsquery('simple',quote_literal(substr(t,8)) || ':*'), .35
+        FROM unnest(%(terms)s::text[]) t WHERE left(t,7)='prefix:'
     ), hits AS (
-        SELECT e.id, ts_rank(k.lexemes,t.term) AS weight,
+        SELECT e.id, t.factor, ts_rank(k.lexemes,t.term) AS weight,
             count(*) OVER (PARTITION BY t.term::text) AS frequency
         FROM terms t JOIN chunks k ON k.lexemes @@ t.term JOIN eligible e ON e.id=k.id
     ), partial AS (
-        SELECT id, sum(ln(1+(SELECT count(*) FROM eligible)::float/frequency)*
+        SELECT id, sum(factor*ln(1+(SELECT count(*) FROM eligible)::float/frequency)*
             weight/(0.08+weight)) AS relevance FROM hits GROUP BY id
     ), signals AS MATERIALIZED (
-        SELECT e.call_id,e.id,coalesce(w.relevance,p.relevance) AS relevance,
+        SELECT e.call_id,e.id,w.artifact_id,w.relevance AS window_relevance,
             p.relevance AS partial_relevance,e.exact,
             w.artifact_id IS NOT NULL OR (p.id IS NOT NULL AND NOT EXISTS (
               SELECT 1 FROM term_windows tw WHERE tw.artifact_id=e.version)) AS matched,
@@ -213,14 +221,22 @@ def search(db, user, req):
           e.offset_chars < w.offset_chars+w.length_chars AND
           e.end_chars>w.offset_chars
     ), candidates AS (
-        SELECT *,CASE WHEN matched OR exact THEN relevance END AS lexical
+        SELECT *,max(partial_relevance) OVER (PARTITION BY artifact_id) AS peak
         FROM signals WHERE matched OR exact OR similarity>0
+    ), weighted AS (
+        -- Only the strongest local match earns the full BM25 window score.
+        -- Keep window-only matches when the two tokenizers disagree.
+        SELECT *,CASE
+          WHEN window_relevance IS NOT NULL AND peak > 0
+            THEN window_relevance * (coalesce(partial_relevance,0) / peak)
+          WHEN matched OR exact THEN coalesce(window_relevance,partial_relevance)
+        END AS lexical FROM candidates
     ), best AS (
         -- Combine signals only for the same chunk, then pick a single result per call.
         SELECT DISTINCT ON (call_id) call_id,id,
           (CASE WHEN exact THEN 1 ELSE 0 END)
             +coalesce(0.8*lexical/nullif(max(lexical) OVER (),0),0)+0.2*similarity AS score
-        FROM candidates ORDER BY call_id,exact DESC,score DESC,partial_relevance DESC NULLS LAST,id
+        FROM weighted ORDER BY call_id,exact DESC,score DESC,partial_relevance DESC NULLS LAST,id
     ), page AS MATERIALIZED (
         SELECT * FROM best ORDER BY score DESC,call_id LIMIT %(limit)s OFFSET %(skip)s
     )
