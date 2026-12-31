@@ -30,12 +30,15 @@ SOURCES = {
 }
 
 
+CHECKPOINT_SOURCES = ("zoom", "voice-memos")
+
+
 def parse(argv=None):
     cli = argparse.ArgumentParser(description="Архив звонков. Без --apply только проверка.")
     commands = cli.add_subparsers(dest="source", required=True)
     status = commands.add_parser("collection-status", help="Показать локальный checkpoint")
     status.add_argument("checkpoint", type=Path)
-    status.add_argument("provider", choices=("zoom",))
+    status.add_argument("provider", choices=CHECKPOINT_SOURCES)
     status.add_argument("--scope", required=True)
     today = datetime.now(UTC).date()
     yesterday = today - timedelta(days=1)
@@ -67,12 +70,13 @@ def parse(argv=None):
         sub.add_argument("--limit", type=int)
         sub.add_argument("--offset", type=int)
         if name == "zoom":
-            sub.add_argument("--checkpoint", type=Path, help="SQLite для регулярного сбора")
             sub.add_argument(
                 "--repair-blank-ids",
                 action="store_true",
                 help="Прочитать из stdin замены старых ID с пробелами по краям или из одних пробелов",
             )
+        if name in CHECKPOINT_SOURCES:
+            sub.add_argument("--checkpoint", type=Path, help="SQLite для регулярного сбора")
             sub.add_argument("--overlap-days", type=int, help="Дней перекрытия (по умолчанию 14)")
             sub.add_argument(
                 "--available-since",
@@ -81,7 +85,7 @@ def parse(argv=None):
             )
         if name in ("zoom", "mymeet", "youtube"):
             sub.add_argument("--media", action="store_true", help="Скачать также аудио и видео")
-        if name in ("zoom", "krisp"):
+        if name in CHECKPOINT_SOURCES or name == "krisp":
             sub.add_argument("--since", type=date.fromisoformat)
             sub.add_argument("--until", type=date.fromisoformat)
         if name in ("voice-memos", "youtube"):
@@ -108,10 +112,21 @@ def parse(argv=None):
         args.until = args.until or yesterday
         if args.overlap_days < 1 or args.until > yesterday:
             cli.error("Нужны положительное перекрытие и завершённые дни UTC")
-    elif args.source == "zoom" and (
-        args.overlap_days is not None or args.available_since or args.repair_blank_ids
-    ):
-        cli.error("--overlap-days, --available-since и --repair-blank-ids требуют --checkpoint")
+        if args.source == "voice-memos":
+            catalog = args.folder / "CloudRecordings.db"
+            if args.checkpoint.resolve() == catalog.resolve() or (
+                catalog.exists() and args.checkpoint.exists() and catalog.samefile(args.checkpoint)
+            ):
+                cli.error("Для checkpoint нужен отдельный файл вне базы Диктофона")
+    elif args.source in CHECKPOINT_SOURCES:
+        if (
+            args.overlap_days is not None
+            or args.available_since
+            or getattr(args, "repair_blank_ids", False)
+        ):
+            cli.error("Параметры регулярного сбора требуют --checkpoint")
+        if args.source == "voice-memos" and (args.since or args.until):
+            cli.error("Для Диктофона --since и --until требуют --checkpoint")
     if args.limit is None:
         args.limit = 10
     if args.offset is None:
@@ -172,7 +187,7 @@ def main(argv=None):
             httpx.Client(base_url=url, headers=headers, timeout=180, trust_env=False) as api,
         ):
             if args.checkpoint:
-                if args.repair_blank_ids:
+                if args.source == "zoom" and args.repair_blank_ids:
                     args.repairs = zoom.blank_id_repairs(json.load(sys.stdin))
 
                 def inventory(start, end, remember):
@@ -180,7 +195,9 @@ def main(argv=None):
                         raise RangeUnavailable
                     window = copy(args)
                     window.since, window.until = start, end
-                    yield from zoom.load(window, provider, require_complete=True, remember=remember)
+                    yield from SOURCES[args.source].load(
+                        window, provider, require_complete=True, remember=remember
+                    )
 
                 status = collect(
                     args.checkpoint,
