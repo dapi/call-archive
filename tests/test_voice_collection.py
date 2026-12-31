@@ -298,3 +298,35 @@ def test_regular_rejects_symlinks_and_empty_media_without_writing_catalog(
 def test_status_cannot_claim_coverage_for_one_off_loaders(source):
     with pytest.raises(SystemExit):
         parse(["collection-status", "state.sqlite", source, "--scope", "demo"])
+
+
+def test_duplicate_id_cannot_hide_missing_recording(tmp_path, catalog, regular):
+    day = stamp(date(2026, 3, 15))
+    first = ("a", "first.wav", day)
+    for name in ("first.wav", "second.wav", "other.wav"):
+        (tmp_path / name).write_bytes(b"audio")
+    catalog(first, ("a", "second.wav", day))
+    assert regular()["completed"] == 0
+    assert b"second.wav" not in (tmp_path / "state.sqlite").read_bytes()
+    catalog(first)
+    assert regular()["checked_until"] is None
+    # A different recording with the same timestamp cannot fill the gap.
+    other = ("c", "other.wav", day)
+    catalog(first, other)
+    assert regular()["error"] == "range_unavailable"
+    catalog(first, other, ("b", "second.wav", day))
+    assert regular(expected=0)["completed"] == 3
+
+
+@pytest.mark.parametrize("fix_first", [True, False])
+def test_duplicate_id_can_be_reassigned_across_days(tmp_path, catalog, regular, fix_first):
+    day = stamp(date(2026, 3, 15))
+    for name in ("first.wav", "second.caf"):
+        (tmp_path / name).write_bytes(b"audio")
+    catalog(("a", "first.wav", day), ("a", "second.caf", day + 86400))
+    assert regular()["completed"] == 0
+    catalog(
+        ("b" if fix_first else "a", "first.wav", day),
+        ("a" if fix_first else "b", "second.caf", day + 86400),
+    )
+    assert regular(expected=0)["completed"] == 2
