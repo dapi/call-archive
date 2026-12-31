@@ -10,8 +10,7 @@ from psycopg.types.json import Jsonb
 
 from . import media
 from .lines import read_lines
-from .search import ACCESS, FILTERS, filters, segments
-from .terms import passage_terms
+from .search import ACCESS, FILTERS, filters, indexed_segments
 
 
 def scope(user):
@@ -239,9 +238,9 @@ def add_artifact(db, call_id, name, role, mime, prepared):
     if role in {"transcript", "subtitles"} and text:
         with db.cursor() as cur:
             cur.executemany(
-                """INSERT INTO chunks(artifact_id,offset_chars,start_line,end_line,passage,citation_v2,match_terms)
-                VALUES (%s,%s,%s,%s,%s,true,%s)""",
-                ((row["id"], *part, passage_terms(part[-1])) for part in segments(text)),
+                """INSERT INTO chunks(artifact_id,offset_chars,start_line,end_line,passage,citation_v2,match_terms,match_span)
+                VALUES (%s,%s,%s,%s,%s,true,%s,%s)""",
+                ((row["id"], *part) for part in indexed_segments(text)),
             )
     return row["id"], True
 

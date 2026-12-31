@@ -232,11 +232,15 @@ def test_park_does_not_match_parks_in_a_different_call(clients, monkeypatch, que
             assert [r["key"] for r in rows] == ["copies"]
 
 
-def test_transliterated_hits_use_only_visible_versions(clients, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_transliterated_hits_use_only_visible_versions(clients, monkeypatch, legacy):
     monkeypatch.setitem(GOLD, "contact", [("Anton Shchukin", VECTORS[3])])
     monkeypatch.setitem(GOLD, "seal", [("Anton Schukin", VECTORS[3])])
     with app.state.pool.connection() as db:
         load(db, 30)
+
+        if legacy:
+            db.execute("UPDATE chunks SET match_terms=NULL,match_span=NULL")
 
         def visible(all_versions=False):
             req = Search(query="Щукин", project="demo", all_versions=all_versions)
@@ -296,6 +300,123 @@ def test_legacy_terms_backfill_is_bounded_and_preserves_citations(clients, monke
         assert search.search(db, USER, req)["results"] == before
         name = Search(query="Антона Щукина", project="demo")
         assert "Anton Shchukin" in search.search(db, USER, name)["results"][0]["passage"]
+
+
+def import_text(clients, key, text):
+    clients(
+        0,
+        "import_call",
+        authority="synthetic",
+        native_id=key,
+        operation_id=key,
+        projects=["demo"],
+        preferred="raw.txt",
+        artifacts=[{"role": "transcript", "name": "raw.txt", "text": text}],
+    ).raise_for_status()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    "text,word",
+    [
+        ("слово " * 431 + "он Robert Parks приехал.", "Parks"),
+        ("слово " * 399 + "был: Spark приехал. " + "слово " * 39, "Spark"),
+    ],
+)
+def test_artificial_edges_are_not_word_boundaries(clients, text, word, legacy):
+    import_text(clients, "edge", text)
+    with app.state.pool.connection() as db:
+        db.execute("DELETE FROM term_windows")
+        if legacy:
+            # Previous imports had terms from clipped words and no search span.
+            db.execute(
+                "UPDATE chunks SET match_span=NULL, match_terms=match_terms || ARRAY['stem:парк']"
+            )
+        for stage in ("initial", "indexed", "backfilled"):
+            if stage == "indexed":
+                search.index_terms(db)
+            if stage == "backfilled":
+                search.backfill_passage_terms(db)
+            for query in ("Park", "Парк"):
+                assert search.search(db, USER, Search(query=query))["results"] == []
+            if word == "Parks":
+                (hit,) = search.search(db, USER, Search(query="Robert Park"))["results"]
+                assert hit["score"] < 1  # Only Robert matches.
+                assert "Robert Parks" in hit["passage"]
+            (hit,) = search.search(db, USER, Search(query=word))["results"]
+            assert hit["score"] > 1
+            assert word in hit["passage"]
+            start = hit["offset_chars"]
+            assert hit["passage"] == text[start : start + len(hit["passage"])]
+
+
+@pytest.mark.parametrize(
+    "query,decoy,answer",
+    [
+        ("договор 123", "Договор 456 согласован.", "Подписали договор номер 123."),
+        ("123 456", "Номера 789 и 999.", "Номера 123 и 456."),
+        ("Project Delta", "Project Beta confirmed.", "Project phase Delta confirmed."),
+        ("Антона Ромашкина", "Антон Петров.", "Anton Romashkin выступил."),
+    ],
+)
+def test_legacy_lookup_during_backfill(clients, monkeypatch, query, decoy, answer):
+    for key in ("contact", "seal"):
+        monkeypatch.setitem(GOLD, key, [(decoy, VECTORS[0]), (answer, VECTORS[0])])
+    with app.state.pool.connection() as db:
+        load(db, 30)
+        for state in ("missing", "partial", "complete"):
+            if state == "missing":
+                db.execute("UPDATE chunks SET match_terms=NULL,match_span=NULL")
+            elif state == "partial":
+                search.backfill_passage_terms(db)
+                db.execute(
+                    "UPDATE chunks SET match_terms=NULL,match_span=NULL WHERE offset_chars>0"
+                )
+            else:
+                search.backfill_passage_terms(db)
+            rows = search.search(db, USER, Search(query=query, project="demo"))["results"]
+            by_key = {row["key"]: row["passage"] for row in rows}
+            for key in ("contact", "seal"):
+                assert answer in by_key[key]
+
+
+@pytest.mark.parametrize("pending", ["Щукин", "Петров"])
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_mixed_queue_ranks_full_name_first(clients, monkeypatch, pending, hybrid):
+    for i in range(12):
+        import_text(
+            clients, f"short-{i}", "Обсудили перенос встречи на завтра. Получили все документы."
+        )
+    for name in ("Щукин", "Петров"):
+        import_text(
+            clients,
+            name,
+            f"Пришёл Антон {name}. "
+            + "Секретарь зафиксировал ход заседания, присутствующие сверили протокол. " * 6,
+        )
+    with app.state.pool.connection() as db:
+        if hybrid:
+            monkeypatch.setenv("JINA_URL", "mock")
+            monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[3]])
+            db.execute(
+                """UPDATE chunks k SET embedding=CASE WHEN c.native_id='Петров'
+                   THEN %s::vector ELSE %s::vector END, model=%s FROM calls c
+                   WHERE k.artifact_id=c.preferred AND c.native_id IN ('Щукин','Петров')""",
+                (vector(3, 0.21), vector(3, 0.20), search.MODEL),
+            )
+        while search.index_terms(db):
+            pass
+        db.execute(
+            "DELETE FROM term_windows WHERE artifact_id=(SELECT preferred FROM calls WHERE native_id=%s)",
+            (pending,),
+        )
+        for indexed in (False, True):
+            if indexed:
+                assert search.index_terms(db) == 1
+            rows = search.search(db, USER, Search(query="Антона Щукина"))["results"]
+            assert len(rows) == 2
+            assert "Антон Щукин" in rows[0]["passage"]
+            assert rows[0]["score"] > rows[1]["score"]
 
 
 def test_quality_distinguishes_calls_from_passages():
