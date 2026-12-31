@@ -146,8 +146,8 @@ def load(db, size):
     copy_rows(db, "fixture_chunks", chunks)
     db.execute(
         """INSERT INTO chunks(artifact_id,offset_chars,start_line,end_line,passage,
-               embedding,model) SELECT ('1'||lpad(n::text,31,'0'))::uuid,offset_chars,start_line,end_line,
-               passage,embedding,%s FROM fixture_chunks ORDER BY n,offset_chars""",
+               embedding,model,citation_v2) SELECT ('1'||lpad(n::text,31,'0'))::uuid,offset_chars,start_line,end_line,
+               passage,embedding,%s,true FROM fixture_chunks ORDER BY n,offset_chars""",
         (search.MODEL,),
     )
     db.execute(
@@ -176,6 +176,25 @@ class Explain:
         return []
 
 
+def quality(cases, results, k):
+    calls, passages = [], []
+    for case, rows in zip(cases, results, strict=True):
+        expected = case.relevant
+        found = {row["key"] for row in rows[:k]} & expected.keys()
+        located = {
+            row["key"]
+            for row in rows[:k]
+            if row["key"] in expected and expected[row["key"]] in row["passage"]
+        }
+        calls.append(len(found) / len(expected))
+        passages.append(len(located) / len(expected))
+    return {
+        f"call_recall@{k}": round(statistics.mean(calls), 3),
+        f"passage_recall@{k}": round(statistics.mean(passages), 3),
+        f"passage_hit@{k}": round(statistics.mean(value > 0 for value in passages), 3),
+    }
+
+
 def measure(db, mode, repeats, explain):
     requests = [Search(query=c.query, project="demo", limit=5) for c in CASES]
     results = []
@@ -195,27 +214,8 @@ def measure(db, mode, repeats, explain):
             start = perf_counter()
             search.search(db, USER, requests[i])
             samples.append((perf_counter() - start) * 1000)
-    metrics = {}
-    for k in (1, 5):
-        metrics[f"call_recall@{k}"] = round(
-            statistics.mean(
-                len({row["key"] for row in rows[:k]} & c.relevant.keys()) / len(c.relevant)
-                for c, rows in zip(CASES, results, strict=True)
-            ),
-            3,
-        )
-        metrics[f"passage_recall@{k}"] = round(
-            statistics.mean(
-                sum(
-                    c.relevant[row["key"]] in row["passage"]
-                    for row in rows[:k]
-                    if row["key"] in c.relevant
-                )
-                / len(c.relevant)
-                for c, rows in zip(CASES, results, strict=True)
-            ),
-            3,
-        )
+    metrics = quality(CASES, results, 1) | quality(CASES, results, 5)
+    metrics["samples"] = len(samples)
     sorted_ms = sorted(samples)
     metrics |= {
         "p50_ms": round(statistics.median(samples), 2),
@@ -256,13 +256,16 @@ def main():
     if min(args.sizes) < len(GOLD) + 2 or args.repeats < 1:
         parser.error("sizes must fit the golden set and repeats must be positive")
     for size in args.sizes:
-        with psycopg.connect(
-            host="127.0.0.1",
-            port=args.port,
-            dbname="archive_test",
-            user="postgres",
-            row_factory=dict_row,
-        ) as db:
+        with (
+            patch.dict(os.environ, JINA_URL=""),
+            psycopg.connect(
+                host="127.0.0.1",
+                port=args.port,
+                dbname="archive_test",
+                user="postgres",
+                row_factory=dict_row,
+            ) as db,
+        ):
             try:
                 db.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
                 schema = sql.Identifier("benchmark_" + uuid4().hex)
@@ -270,7 +273,6 @@ def main():
                 db.execute(sql.SQL("SET LOCAL search_path TO {},public").format(schema))
                 db.execute(Path("archive/schema.sql").read_text())
                 load(db, size)
-                os.environ.pop("JINA_URL", None)
                 result = {
                     "size": size,
                     "postgres": db.info.server_version,

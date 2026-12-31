@@ -154,7 +154,14 @@ def search(db, user, req):
     }
     rows = db.execute(
         """WITH eligible AS MATERIALIZED (
-        SELECT c.id AS call_id,k.id,k.artifact_id AS version,k.offset_chars
+        SELECT c.id AS call_id,k.id,k.artifact_id AS version,k.offset_chars,
+            k.offset_chars+length(k.passage) AS end_chars,
+            strpos(lower(k.passage),lower(%(q)s))>0 AS exact,
+            -- Cosine distance is NaN for a zero vector. PostgreSQL sorts NaN
+            -- above finite scores, so treat it like a missing embedding.
+            CASE WHEN %(vector)s::vector IS NOT NULL AND k.model=%(model)s
+              THEN greatest(0,1-nullif(k.embedding <=> %(vector)s::vector,'NaN'::float))
+              ELSE 0 END AS similarity
         FROM calls c JOIN artifacts a ON c.id=a.call_id
         JOIN chunks k ON a.id=k.artifact_id
         WHERE """
@@ -197,16 +204,14 @@ def search(db, user, req):
             weight/(0.08+weight)) AS relevance FROM hits GROUP BY id
     ), signals AS MATERIALIZED (
         SELECT e.call_id,e.id,coalesce(w.relevance,p.relevance) AS relevance,
-            p.relevance AS partial_relevance,
-            strpos(lower(k.passage),lower(%(q)s))>0 AS exact,
+            p.relevance AS partial_relevance,e.exact,
             w.artifact_id IS NOT NULL OR (p.id IS NOT NULL AND NOT EXISTS (
               SELECT 1 FROM term_windows tw WHERE tw.artifact_id=e.version)) AS matched,
-            CASE WHEN %(vector)s::vector IS NOT NULL AND k.model=%(model)s
-              THEN greatest(0,1-(k.embedding <=> %(vector)s::vector)) ELSE 0 END AS similarity
-        FROM eligible e JOIN chunks k ON k.id=e.id LEFT JOIN partial p ON p.id=e.id
+            e.similarity
+        FROM eligible e LEFT JOIN partial p ON p.id=e.id
         LEFT JOIN windows_best w ON e.version=w.artifact_id AND
           e.offset_chars < w.offset_chars+w.length_chars AND
-          e.offset_chars+length(k.passage)>w.offset_chars
+          e.end_chars>w.offset_chars
     ), candidates AS (
         SELECT *,CASE WHEN matched OR exact THEN relevance END AS lexical
         FROM signals WHERE matched OR exact OR similarity>0
