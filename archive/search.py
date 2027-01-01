@@ -304,8 +304,9 @@ def search(db, user, req):
                 ELSE 0 END AS phrase,
             CASE WHEN k.match_version<2 OR k.match_terms IS NULL OR k.match_span IS NULL THEN ARRAY(
                 SELECT jsonb_array_elements_text(legacy.hit->2))
-              WHEN k.match_terms && %(terms)s::text[] THEN ARRAY(
-                SELECT t FROM unnest(%(terms)s::text[]) t WHERE t=ANY(k.match_terms))
+              ELSE ARRAY(
+                SELECT t FROM unnest(%(terms)s::text[]) t
+                WHERE strpos(packed.terms,chr(1)||t||chr(1))>0)
             END AS local_hits,
             -- Cosine distance is NaN for a zero vector. PostgreSQL sorts NaN
             -- above finite scores, so treat it like a missing embedding.
@@ -314,6 +315,10 @@ def search(db, user, req):
               ELSE 0 END AS similarity
         FROM calls c JOIN artifacts a ON c.id=a.call_id
         JOIN chunks k ON a.id=k.artifact_id
+        -- Normalized terms never contain U+0001. Delimit both ends to compare
+        -- whole terms without repeatedly unpacking or walking a TOASTed array.
+        CROSS JOIN LATERAL (SELECT chr(1)||array_to_string(k.match_terms,chr(1))||chr(1)
+            AS terms OFFSET 0) packed
         CROSS JOIN LATERAL (SELECT %(legacy)s::jsonb->(k.id::text) AS hit) legacy
         CROSS JOIN LATERAL (SELECT CASE WHEN k.match_version=2 AND k.match_span IS NOT NULL THEN k.match_span
             WHEN legacy.hit IS NOT NULL THEN int4range((legacy.hit->>0)::int,(legacy.hit->>1)::int)
@@ -327,14 +332,18 @@ def search(db, user, req):
         SELECT count(*) AS n, greatest(avg(length_terms),1) AS average
         FROM term_windows w JOIN corpus t ON t.version=w.artifact_id
     ), matches AS MATERIALIZED (
-        SELECT w.artifact_id,w.offset_chars,w.length_chars,w.length_terms,w.frequencies AS freq
+        -- Unpack JSONB once per matching window, before the per-term lookups.
+        SELECT w.artifact_id,w.offset_chars,w.length_chars,w.length_terms,
+           w.frequencies || '{}'::jsonb AS freq
         FROM term_windows w JOIN corpus t ON t.version=w.artifact_id
         WHERE w.frequencies ?| %(terms)s::text[]
     ), occurrences AS MATERIALIZED (
         SELECT m.artifact_id,m.offset_chars,m.length_chars,m.length_terms,t.term,
-           (m.freq->>t.term)::float AS tf
+           t.tf::float AS tf
         FROM matches m CROSS JOIN LATERAL (
-          SELECT term FROM unnest(%(terms)s::text[]) u(term) WHERE m.freq ? term OFFSET 0
+          SELECT term, f.tf FROM unnest(%(terms)s::text[]) u(term)
+          CROSS JOIN LATERAL (SELECT m.freq->>term AS tf OFFSET 0) f
+          WHERE f.tf IS NOT NULL OFFSET 0
         ) t
     ), counts AS (
         SELECT *, count(*) OVER (PARTITION BY term) AS df FROM occurrences
