@@ -1,6 +1,12 @@
 name: Test and publish
 on:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      verify_tag:
+        description: Existing stable tag to test without publishing
+        required: true
+        type: string
   push:
     branches: [main]
     tags: ['v*']
@@ -8,10 +14,18 @@ permissions:
   contents: read
 jobs:
   test:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     uses: ./.github/workflows/verify-image.yml
     with:
       runner: ${{ github.event_name == 'push' && 'call-archive-release-isolated' || 'ubuntu-latest' }}
+  verify-only:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify-image.yml
+    with:
+      runner: call-archive-release-isolated
+      verify_tag: ${{ inputs.verify_tag }}
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
