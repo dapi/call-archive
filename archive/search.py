@@ -219,7 +219,16 @@ FILTERS = (
 )
 
 
-def exact_pattern(query):
+def quoted_phrase(query):
+    value = query.strip()
+    if len(value) < 3 or (value[0], value[-1]) not in {('"', '"'), ('«', '»'), ('“', '”')}:
+        return None
+    phrase = value[1:-1].strip()
+    # Only a single quoted phrase opts in, not e.g. two quoted operands.
+    return phrase if phrase and not any(ch in phrase for ch in '"«»“”') else None
+
+
+def exact_pattern(query, *, flexible_space=False):
     # A literal phrase ending in Park must not get the exact bonus for Parks.
     start = r"\m" if query[0].isalnum() else ""
     end = r"\M" if query[-1].isalnum() else ""
@@ -227,7 +236,11 @@ def exact_pattern(query):
         start += r"(?<![[:digit:]][.,，．])"
     if query[-1].isdigit():
         end += r"(?![.,，．][[:digit:]])"
-    return start + re.escape(query.lower()) + end
+    literal = (
+        '[[:space:]]+'.join(map(re.escape, query.lower().split()))
+        if flexible_space else re.escape(query.lower())
+    )
+    return start + literal + end
 
 
 def legacy_matches(db, params):
@@ -246,13 +259,18 @@ def legacy_matches(db, params):
     # Exact phrases (including stop words) and pending windows need a separate path.
     with db.cursor(name="legacy_matches") as cur:
         cur.execute(
-            MISSING_TERMS
+            MISSING_TERMS.replace(
+                "SELECT k.id,k.passage,",
+                "SELECT k.id,k.passage,(%(quoted)s AND lower(k.passage) ~ %(pattern)s) AS quoted_hit,",
+                1,
+            )
             + " AND "
             + FILTERS
             + """
             AND (%(all)s OR c.preferred=a.id)
             AND (k.match_terms && %(terms)s::text[]
-                OR strpos(lower(k.passage),lower(%(q)s))>0
+                OR CASE WHEN %(quoted)s THEN lower(k.passage) ~ %(pattern)s
+                        ELSE strpos(lower(k.passage),lower(%(q)s))>0 END
                 OR ((k.match_version<2 OR k.match_terms IS NULL) AND (
                     NOT EXISTS (SELECT 1 FROM term_windows w WHERE w.artifact_id=k.artifact_id)
                     OR EXISTS (SELECT 1 FROM term_windows w WHERE w.artifact_id=k.artifact_id
@@ -263,27 +281,30 @@ def legacy_matches(db, params):
             passage = row["passage"]
             terms, span = old_passage_index(row)
             hits = wanted.intersection(terms)
-            if hits or literal in passage[span.lower : span.upper].lower():
+            if hits or row["quoted_hit"] or literal in passage[span.lower : span.upper].lower():
                 matches[row["id"]] = [span.lower, span.upper, sorted(hits)]
     return Jsonb(matches)
 
 
 def search(db, user, req):
+    phrase = quoted_phrase(req.query)
+    query = phrase if phrase is not None else req.query
     vector = None
     if os.getenv("JINA_URL"):
         try:
-            vector = embed([req.query], "query")[0]
+            vector = embed([query], "query")[0]
         except (ValueError, TypeError, KeyError, httpx.HTTPError):
             pass
-    terms = list(dict.fromkeys(normalized_terms(req.query)))[:40]
-    words = SOURCE_TOKEN.findall(req.query)
+    terms = list(dict.fromkeys(normalized_terms(query)))[:40]
+    words = SOURCE_TOKEN.findall(query)
     params = filters(user, req) | {
-        "q": req.query,
+        "q": query,
+        "quoted": phrase is not None,
         "vector": vector,
         "model": MODEL,
         "all": req.all_versions,
         "terms": terms,
-        "pattern": exact_pattern(req.query),
+        "pattern": exact_pattern(query, flexible_space=phrase is not None),
         "first_terms": normalized_terms(words[0]) if words else [],
         "last_terms": normalized_terms(words[-1]) if words else [],
     }
@@ -294,7 +315,7 @@ def search(db, user, req):
             k.offset_chars+length(k.passage) AS end_chars,bounds.span,
             -- A phrase that only looks complete at a cut must lose ties to
             -- an overlapping passage showing the actual word.
-            CASE WHEN strpos(lower(k.passage),lower(%(q)s))>0 THEN
+            CASE WHEN %(quoted)s OR strpos(lower(k.passage),lower(%(q)s))>0 THEN
                 CASE WHEN lower(substr(k.passage,1+lower(bounds.span),upper(bounds.span)-lower(bounds.span)))
                           ~ %(pattern)s THEN 1
                      WHEN lower(k.passage) ~ %(pattern)s THEN
@@ -398,11 +419,12 @@ def search(db, user, req):
     ), best AS (
         -- Combine signals only for the same chunk, then pick a single result per call.
         SELECT DISTINCT ON (call_id) call_id,id,CASE WHEN cut_phrase THEN span END AS trim_span,
+          (%(quoted)s AND exact) AS quoted_hit,
           (CASE WHEN exact THEN 1 ELSE 0 END)
             +coalesce(0.8*lexical/nullif(max(lexical) OVER (),0),0)+0.2*similarity AS score
         FROM weighted ORDER BY call_id,exact DESC,score DESC,partial_relevance DESC NULLS LAST,id
     ), page AS MATERIALIZED (
-        SELECT * FROM best ORDER BY score DESC,call_id LIMIT %(limit)s OFFSET %(skip)s
+        SELECT * FROM best ORDER BY quoted_hit DESC,score DESC,call_id LIMIT %(limit)s OFFSET %(skip)s
     )
     SELECT c.id AS call_id,c.source_key AS key,
       coalesce(c.edits->>'title',c.original->>'title') AS title,c.recorded_at,
@@ -410,7 +432,7 @@ def search(db, user, req):
       k.citation_v2,p.trim_span,
       CASE WHEN NOT k.citation_v2 THEN a.content END AS legacy_content
     FROM page p JOIN calls c ON c.id=p.call_id JOIN chunks k ON k.id=p.id
-    JOIN artifacts a ON a.id=k.artifact_id ORDER BY p.score DESC,p.call_id""",
+    JOIN artifacts a ON a.id=k.artifact_id ORDER BY p.quoted_hit DESC,p.score DESC,p.call_id""",
         params,
     ).fetchall()
     for row in rows:

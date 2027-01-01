@@ -697,6 +697,30 @@ def test_exact_bonus_requires_real_boundary(clients, suffix):
             assert hit["score"] < 1
 
 
+@pytest.mark.parametrize('query', ['"агентная разработка"', '«агентная разработка»', ' “агентная разработка” '])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_quoted_phrase_prioritizes_exact_matches_across_pages(clients, query, legacy):
+    import_text(clients, "related", "Агентная и программная разработка.")
+    import_text(clients, "exact", "Доклад: Агентная\n  разработка.")
+    import_text(clients, "also-exact", "Тема — агентная разработка.")
+    with app.state.pool.connection() as db:
+        if legacy:
+            db.execute("UPDATE chunks SET match_terms=NULL,match_span=NULL,match_version=1")
+        rows = [search.search(db, USER, Search(query=query, limit=1, offset=i))["results"][0]
+                for i in range(3)]
+    assert {row["key"].rsplit("/", 1)[-1] for row in rows[:2]} == {"exact", "also-exact"}
+    assert rows[-1]["key"].endswith("/related")
+    assert all("агентная разработка" in " ".join(row["passage"].casefold().split())
+               for row in rows[:2])
+
+
+def test_quoted_phrase_parser_keeps_ordinary_queries_unchanged():
+    assert search.quoted_phrase('"one" "two"') is None
+    assert search.quoted_phrase('prefix "one"') is None
+    assert search.quoted_phrase('«one”') is None
+    assert search.quoted_phrase('" "') is None
+
+
 def test_generated_token_boundaries():
     rng = random.Random(27)
     for _ in range(100):
