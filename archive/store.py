@@ -239,7 +239,7 @@ def add_artifact(db, call_id, name, role, mime, prepared):
         with db.cursor() as cur:
             cur.executemany(
                 """INSERT INTO chunks(artifact_id,offset_chars,start_line,end_line,passage,citation_v2,match_terms,match_span,match_version)
-                VALUES (%s,%s,%s,%s,%s,true,%s,%s,2)""",
+                VALUES (%s,%s,%s,%s,%s,true,%s,%s,3)""",
                 ((row["id"], *part) for part in indexed_segments(text)),
             )
     return row["id"], True

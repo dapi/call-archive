@@ -697,6 +697,82 @@ def test_exact_bonus_requires_real_boundary(clients, suffix):
             assert hit["score"] < 1
 
 
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("decoy", ["Выступил Shchukin.", "Выступил Anton Petrov."])
+def test_literal_spelling_does_not_outvote_transliterated_name(clients, monkeypatch, decoy, hybrid):
+    answer = "Выступил Антон Щукин."
+    monkeypatch.setitem(GOLD, "seal", [(decoy, vector(3, 0.21)), (answer, vector(3, 0.20))])
+    monkeypatch.setitem(GOLD, "contact", [("Назначили встречу.", VECTORS[0])])
+    if hybrid:
+        monkeypatch.setenv("JINA_URL", "mock")
+        monkeypatch.setattr(search, "embed", lambda *_: [VECTORS[3]])
+    with app.state.pool.connection() as db:
+        load(db, 30)
+        for indexed in (False, True):
+            if indexed:
+                search.index_terms(db)
+            for legacy in (False, True):
+                if legacy:
+                    db.execute("UPDATE chunks SET match_version=1")
+                hit = search.search(db, USER, Search(query="Anton Shchukin", project="demo"))["results"][0]
+                assert hit["key"] == "seal"
+                assert answer in hit["passage"]
+                if legacy:
+                    search.backfill_passage_terms(db)
+
+
+@pytest.mark.parametrize("offset,identifier", [(2588, "Robert Park23"), (2399, "23Robert Park")])
+def test_clipped_identifier_never_creates_exact_phrase(clients, offset, identifier):
+    text = " " * offset + identifier + " приехал." + " " * 220
+    import_text(clients, "identifier", text)
+    with app.state.pool.connection() as db:
+        db.execute("DELETE FROM term_windows")
+        for stage in ("fresh", "old", "indexed", "backfilled"):
+            if stage == "old":
+                db.execute("UPDATE chunks SET match_version=1")
+            if stage == "indexed":
+                search.index_terms(db)
+            if stage == "backfilled":
+                search.backfill_passage_terms(db)
+            (hit,) = search.search(db, USER, Search(query="Robert Park"))["results"]
+            assert hit["score"] < 1, stage
+            assert identifier in hit["passage"], stage
+
+
+@pytest.mark.parametrize("unit,count", [("10,", 80), ("1234,", 81), ("10，", 80)])
+def test_legacy_numeric_chain_matches_import(clients, unit, count):
+    text = (unit * count).rjust(2400) + "123,4567 Премия оплачена." + " " * 220
+    import_text(clients, "chain", text)
+    with app.state.pool.connection() as db:
+        snapshot = "SELECT offset_chars,match_terms,match_span FROM chunks ORDER BY offset_chars"
+        expected = db.execute(snapshot).fetchall()
+        db.execute("DELETE FROM term_windows")
+        for stage in ("fresh", "broken", "old", "indexed", "backfilled", "reapplied"):
+            if stage == "broken":
+                db.execute(
+                    """UPDATE chunks SET match_version=2,match_terms=ARRAY['number:4567'],
+                       match_span=int4range(3,length(passage)) WHERE offset_chars>0"""
+                )
+                db.execute(Path("archive/schema.sql").read_text())
+                assert db.execute(
+                    "SELECT count(*) AS n FROM chunks WHERE match_version<2"
+                ).fetchone()["n"] == 1
+            if stage == "old":
+                db.execute("UPDATE chunks SET match_version=1")
+            if stage == "indexed":
+                search.index_terms(db)
+            if stage == "backfilled":
+                assert search.backfill_passage_terms(db) == 2
+            if stage == "reapplied":
+                db.execute(Path("archive/schema.sql").read_text())
+                assert search.backfill_passage_terms(db) == 0
+            if count % 2 == 0:
+                assert not search.search(db, USER, Search(query="4567"))["results"], stage
+                assert search.search(db, USER, Search(query="123.4567"))["results"], stage
+            if stage in ("backfilled", "reapplied"):
+                assert db.execute(snapshot).fetchall() == expected
+
+
 def test_generated_token_boundaries():
     rng = random.Random(27)
     for _ in range(100):

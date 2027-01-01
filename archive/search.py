@@ -64,6 +64,10 @@ def old_passage_index(row):
     return passage_index(text, start, start + len(row["passage"]), first)
 
 
+def needs_full_context(row):
+    return len(row["before"]) == 200 and not any(c.isspace() for c in row["before"])
+
+
 def indexed_segments(text):
     # Advance once over the source. Looking back from every left edge can
     # mis-pair decimals in 1,2,3,4 and is quadratic for long runs of digits.
@@ -137,9 +141,10 @@ def windows(text):
         start = end
 
 
-# substr() is one-based. Bound the left context to the passage overlap,
-# even for continuous numeric data. Two following characters cover ".5".
-MISSING_TERMS = """SELECT k.id,k.passage,
+# substr() is one-based. Continuous numeric runs may require the full source
+# to preserve token pairing; ordinary prose stays within the overlap. Two
+# following characters cover ".5".
+MISSING_TERMS = """SELECT k.id,k.artifact_id,k.offset_chars,k.passage,
     substr(a.content,k.offset_chars-199,200) AS before,
     substr(a.content,k.offset_chars+length(k.passage)+1,2) AS after
     FROM chunks k JOIN artifacts a ON a.id=k.artifact_id
@@ -152,10 +157,25 @@ def backfill_passage_terms(db):
         MISSING_TERMS + " ORDER BY k.id LIMIT 128 FOR UPDATE OF k SKIP LOCKED"
     ).fetchall()
     if batch:
+        artifact_ids = list({row["artifact_id"] for row in batch if needs_full_context(row)})
+        indexes = {}
+        if artifact_ids:
+            rows = db.execute(
+                "SELECT id,content FROM artifacts WHERE id=ANY(%s)", (artifact_ids,)
+            ).fetchall()
+            indexes = {
+                row["id"]: {part[0]: part[4:] for part in indexed_segments(row["content"])}
+                for row in rows
+            }
+        updates = []
+        for row in batch:
+            index = indexes.get(row["artifact_id"], {}).get(row["offset_chars"])
+            terms, span = index if index is not None else old_passage_index(row)
+            updates.append((terms, span, row["id"]))
         with db.cursor() as cur:
             cur.executemany(
-                "UPDATE chunks SET match_terms=%s,match_span=%s,match_version=2 WHERE id=%s",
-                ((*old_passage_index(row), row["id"]) for row in batch),
+                "UPDATE chunks SET match_terms=%s,match_span=%s,match_version=3 WHERE id=%s",
+                updates,
             )
     return len(batch)
 
@@ -244,6 +264,7 @@ def legacy_matches(db, params):
     # Old arrays may contain extra edge tokens, so use them only as a prefilter.
     # Without an array, matching windows can rule out unrelated recordings.
     # Exact phrases (including stop words) and pending windows need a separate path.
+    indexes = {}
     with db.cursor(name="legacy_matches") as cur:
         cur.execute(
             MISSING_TERMS
@@ -261,7 +282,18 @@ def legacy_matches(db, params):
         )
         for row in cur:
             passage = row["passage"]
-            terms, span = old_passage_index(row)
+            index = None
+            if needs_full_context(row):
+                artifact_id = row["artifact_id"]
+                if artifact_id not in indexes:
+                    content = db.execute(
+                        "SELECT content FROM artifacts WHERE id=%s", (artifact_id,)
+                    ).fetchone()["content"]
+                    indexes[artifact_id] = {
+                        part[0]: part[4:] for part in indexed_segments(content)
+                    }
+                index = indexes[artifact_id].get(row["offset_chars"])
+            terms, span = index if index is not None else old_passage_index(row)
             hits = wanted.intersection(terms)
             if hits or literal in passage[span.lower : span.upper].lower():
                 matches[row["id"]] = [span.lower, span.upper, sorted(hits)]
@@ -295,8 +327,15 @@ def search(db, user, req):
             -- A phrase that only looks complete at a cut must lose ties to
             -- an overlapping passage showing the actual word.
             CASE WHEN strpos(lower(k.passage),lower(%(q)s))>0 THEN
-                CASE WHEN lower(substr(k.passage,1+lower(bounds.span),upper(bounds.span)-lower(bounds.span)))
+                CASE WHEN strpos(lower(substr(k.passage,1+lower(bounds.span),upper(bounds.span)-lower(bounds.span))),lower(%(q)s))>0
+                          AND lower(substr(k.passage,greatest(lower(bounds.span)-1,1),
+                              upper(bounds.span)-lower(bounds.span)
+                              + least(lower(bounds.span),2)
+                              + least(length(k.passage)-upper(bounds.span),2)))
                           ~ %(pattern)s THEN 1
+                     WHEN upper(bounds.span)<length(k.passage)
+                          AND right(lower(substr(k.passage,1+lower(bounds.span),upper(bounds.span)-lower(bounds.span))),length(%(q)s))=lower(%(q)s)
+                         THEN -3
                      WHEN lower(k.passage) ~ %(pattern)s THEN
                          CASE WHEN lower(bounds.span)>0 AND starts_with(lower(k.passage),lower(%(q)s))
                               THEN -1 ELSE -2 END
@@ -315,7 +354,7 @@ def search(db, user, req):
         FROM calls c JOIN artifacts a ON c.id=a.call_id
         JOIN chunks k ON a.id=k.artifact_id
         CROSS JOIN LATERAL (SELECT %(legacy)s::jsonb->(k.id::text) AS hit) legacy
-        CROSS JOIN LATERAL (SELECT CASE WHEN k.match_version=2 AND k.match_span IS NOT NULL THEN k.match_span
+        CROSS JOIN LATERAL (SELECT CASE WHEN k.match_version>=2 AND k.match_span IS NOT NULL THEN k.match_span
             WHEN legacy.hit IS NOT NULL THEN int4range((legacy.hit->>0)::int,(legacy.hit->>1)::int)
             ELSE 'empty'::int4range END AS span) bounds
         WHERE """
@@ -340,7 +379,7 @@ def search(db, user, req):
         SELECT *, count(*) OVER (PARTITION BY term) AS df FROM occurrences
     ), scores AS (
         SELECT artifact_id,offset_chars,length_chars,
-          sum((CASE WHEN left(term,7)='prefix:' THEN .35 ELSE 1 END) *
+          sum((CASE WHEN left(term,8)='literal:' THEN .2 WHEN left(term,7)='prefix:' THEN .35 ELSE 1 END) *
             ln(1+(n-df+.5)/(df+.5))*tf*2.2/(tf+1.2*(.25+.75*length_terms/average))) AS relevance
         FROM counts CROSS JOIN lengths GROUP BY artifact_id,offset_chars,length_chars
     ), windows_best AS (
@@ -352,12 +391,13 @@ def search(db, user, req):
         SELECT e.id,term,count(*) OVER (PARTITION BY term) AS frequency
         FROM eligible e CROSS JOIN LATERAL unnest(e.local_hits) term
     ), partial AS (
-        SELECT id,sum((CASE WHEN left(term,7)='prefix:' THEN .35 ELSE 1 END) *
+        SELECT id,sum((CASE WHEN left(term,8)='literal:' THEN .2 WHEN left(term,7)='prefix:' THEN .35 ELSE 1 END) *
             ln(1+(SELECT count(*) FROM eligible)::float/frequency)) AS relevance
         FROM hits GROUP BY id
     ), signals AS MATERIALIZED (
         SELECT e.call_id,e.id,e.span,w.artifact_id,w.relevance AS window_relevance,
             p.relevance AS partial_relevance,e.phrase=1 AS exact,e.phrase<0 AS cut_phrase,
+            e.phrase=-3 AS identifier_cut,
             w.artifact_id IS NOT NULL OR (p.id IS NOT NULL AND NOT EXISTS (
               SELECT 1 FROM term_windows tw WHERE tw.artifact_id=e.version)) AS matched,
             e.similarity
@@ -391,7 +431,7 @@ def search(db, user, req):
         SELECT DISTINCT ON (call_id) call_id,id,CASE WHEN cut_phrase THEN span END AS trim_span,
           (CASE WHEN exact THEN 1 ELSE 0 END)
             +coalesce(0.8*lexical/nullif(max(lexical) OVER (),0),0)+0.2*similarity AS score
-        FROM weighted ORDER BY call_id,exact DESC,score DESC,partial_relevance DESC NULLS LAST,id
+        FROM weighted ORDER BY call_id,exact DESC,score DESC,identifier_cut,partial_relevance DESC NULLS LAST,id
     ), page AS MATERIALIZED (
         SELECT * FROM best ORDER BY score DESC,call_id LIMIT %(limit)s OFFSET %(skip)s
     )

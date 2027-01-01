@@ -91,6 +91,10 @@ BEGIN
         );
     END IF;
 END $$;
+-- v3 repairs continuous numeric runs already migrated with truncated context.
+UPDATE chunks k SET match_version=1 FROM artifacts a
+WHERE a.id=k.artifact_id AND k.match_version=2 AND k.offset_chars>=200
+  AND substr(a.content,k.offset_chars-199,200) !~ '[[:space:]]';
 CREATE INDEX IF NOT EXISTS chunks_pending_tokens ON chunks(id)
     WHERE match_version<2 OR match_span IS NULL OR match_terms IS NULL;
 -- Older BM25 windows could cut words at 6000 characters. Invalidate only
