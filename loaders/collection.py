@@ -152,6 +152,16 @@ def _group(stamp, identifiers, count):
     return (_digest(stamp) if stamp else None, sorted(map(_digest, identifiers)), count)
 
 
+def _candidate(window, native, stamp, ids, size):
+    return (
+        _digest(native),
+        window,
+        _digest(stamp) if stamp else None,
+        set(map(_digest, ids)),
+        size,
+    )
+
+
 def _covered(window, snapshot, candidates):
     # Each row needs its own meeting. Reassign a flexible match if a later
     # row has only one possible UUID. A timestamp also pins a misplaced row
@@ -253,6 +263,28 @@ class Pending:
             (*self.key, str(start), str(end), json.dumps(snapshot), len(snapshot["rows"])),
         )
 
+    def _remember_partial_snapshot(self, window, rows):
+        # A partial retry can reveal new recordings. Preserve their evidence
+        # without trusting a provisional ID. A filename already claimed by an
+        # earlier group may be temporarily reused; retain the original claim
+        # and require a distinct row for each observed timestamp in this scan.
+        claimed = {
+            name
+            for bounds, group in self.groups
+            if bounds == window
+            for _, names, _ in group["rows"]
+            for name in names
+        }
+        # Even a previously known peer can now share its ID with a new row.
+        # Keep all rows together so each needs a distinct match on recovery.
+        evidence = []
+        for stamp, names, count in rows:
+            when, hashes, size = _group(stamp, names, count)
+            evidence.append((when, [h for h in hashes if h not in claimed], size))
+        if evidence:
+            with self.db:
+                self._save_group(window, {"rows": evidence, "known": []})
+
     def replay(self, enumerate_inventory, start, end):
         # Recheck the exact bounds that produced a total. A new meeting on
         # another day must not make up for a missing row on a failed page.
@@ -282,7 +314,23 @@ class Pending:
         peers=(),
         days=(),
         candidates=(),
+        snapshot_rows=None,
     ):
+        snapshot_candidates = (
+            [_candidate(window, *row) for row in candidates] if self.groups else []
+        )
+        if snapshot_rows is not None:
+            # A local catalog is a complete snapshot of this exact replay window.
+            # Until every ambiguous row is accounted for, even a now-unique ID
+            # could belong to the missing sibling. Do not persist its bindings.
+            for bounds, snapshot in self.groups:
+                if bounds == window and (
+                    reported < self.windows.get(window, 0)
+                    or not _covered(window, snapshot, snapshot_candidates)
+                ):
+                    self._remember_partial_snapshot(window, snapshot_rows)
+                    raise RangeUnavailable
+
         # Discovery is durable even if the continuation token or a later page
         # fails validation. Only stage removal of a marker until the run finishes.
         changed_day = False
@@ -331,17 +379,7 @@ class Pending:
                 )
         if changed_day or (window is not None and reported is not None and reported < expected):
             raise RangeUnavailable
-        if self.groups:
-            for native, stamp, ids, size in candidates:
-                self.candidates.append(
-                    (
-                        _digest(native),
-                        window,
-                        _digest(stamp) if stamp else None,
-                        set(map(_digest, ids)),
-                        size,
-                    )
-                )
+        self.candidates.extend(snapshot_candidates)
         for native, size in complete:
             marker = _file_hash(native, "")
             if size < self.expected.get(marker, 0):
