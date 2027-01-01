@@ -144,7 +144,7 @@ def windows(text):
 # substr() is one-based. Continuous numeric runs may require the full source
 # to preserve token pairing; ordinary prose stays within the overlap. Two
 # following characters cover ".5".
-MISSING_TERMS = """SELECT k.id,k.artifact_id,k.offset_chars,k.passage,
+MISSING_TERMS = """SELECT {extra_columns}k.id,k.artifact_id,k.offset_chars,k.passage,
     substr(a.content,k.offset_chars-199,200) AS before,
     substr(a.content,k.offset_chars+length(k.passage)+1,2) AS after
     FROM chunks k JOIN artifacts a ON a.id=k.artifact_id
@@ -154,7 +154,7 @@ MISSING_TERMS = """SELECT k.id,k.artifact_id,k.offset_chars,k.passage,
 
 def backfill_passage_terms(db):
     batch = db.execute(
-        MISSING_TERMS + " ORDER BY k.id LIMIT 128 FOR UPDATE OF k SKIP LOCKED"
+        MISSING_TERMS.format(extra_columns="") + " ORDER BY k.id LIMIT 128 FOR UPDATE OF k SKIP LOCKED"
     ).fetchall()
     if batch:
         artifact_ids = list({row["artifact_id"] for row in batch if needs_full_context(row)})
@@ -280,12 +280,10 @@ def legacy_matches(db, params):
     indexes = {}
     with db.cursor(name="legacy_matches") as cur:
         cur.execute(
-            MISSING_TERMS.replace(
-                "SELECT k.id,k.passage,",
-                "SELECT k.id,k.passage,CASE WHEN %(quoted)s AND "
+            MISSING_TERMS.format(
+                extra_columns="CASE WHEN %(quoted)s AND "
                 "strpos(lower(k.passage),lower(%(anchor)s))>0 "
                 "THEN lower(k.passage) ~ %(pattern)s ELSE false END AS quoted_hit,",
-                1,
             )
             + " AND "
             + FILTERS
