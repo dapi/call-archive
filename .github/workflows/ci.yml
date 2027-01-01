@@ -8,7 +8,8 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # One-off isolated runner for the maintainer's search PR; never route forks here.
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 16 && github.event.pull_request.head.repo.full_name == github.repository && 'call-archive-pr16-isolated' || 'ubuntu-latest' }}
     timeout-minutes: 15
     services:
       postgres:
