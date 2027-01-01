@@ -261,7 +261,9 @@ def legacy_matches(db, params):
         cur.execute(
             MISSING_TERMS.replace(
                 "SELECT k.id,k.passage,",
-                "SELECT k.id,k.passage,(%(quoted)s AND lower(k.passage) ~ %(pattern)s) AS quoted_hit,",
+                "SELECT k.id,k.passage,CASE WHEN %(quoted)s AND "
+                "strpos(lower(k.passage),lower(%(anchor)s))>0 "
+                "THEN lower(k.passage) ~ %(pattern)s ELSE false END AS quoted_hit,",
                 1,
             )
             + " AND "
@@ -269,8 +271,8 @@ def legacy_matches(db, params):
             + """
             AND (%(all)s OR c.preferred=a.id)
             AND (k.match_terms && %(terms)s::text[]
-                OR CASE WHEN %(quoted)s THEN lower(k.passage) ~ %(pattern)s
-                        ELSE strpos(lower(k.passage),lower(%(q)s))>0 END
+                OR CASE WHEN strpos(lower(k.passage),lower(%(anchor)s))=0 THEN false
+                        WHEN %(quoted)s THEN lower(k.passage) ~ %(pattern)s ELSE true END
                 OR ((k.match_version<2 OR k.match_terms IS NULL) AND (
                     NOT EXISTS (SELECT 1 FROM term_windows w WHERE w.artifact_id=k.artifact_id)
                     OR EXISTS (SELECT 1 FROM term_windows w WHERE w.artifact_id=k.artifact_id
@@ -299,6 +301,9 @@ def search(db, user, req):
     words = SOURCE_TOKEN.findall(query)
     params = filters(user, req) | {
         "q": query,
+        # Every whitespace-flexible match contains each literal operand.
+        # Reject the bulk of passages with a cheap substring check before regex.
+        "anchor": max(query.split(), key=len) if phrase is not None else query,
         "quoted": phrase is not None,
         "vector": vector,
         "model": MODEL,
@@ -315,7 +320,7 @@ def search(db, user, req):
             k.offset_chars+length(k.passage) AS end_chars,bounds.span,
             -- A phrase that only looks complete at a cut must lose ties to
             -- an overlapping passage showing the actual word.
-            CASE WHEN %(quoted)s OR strpos(lower(k.passage),lower(%(q)s))>0 THEN
+            CASE WHEN strpos(lower(k.passage),lower(%(anchor)s))>0 THEN
                 CASE WHEN lower(substr(k.passage,1+lower(bounds.span),upper(bounds.span)-lower(bounds.span)))
                           ~ %(pattern)s THEN 1
                      WHEN lower(k.passage) ~ %(pattern)s THEN
