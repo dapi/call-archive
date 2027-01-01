@@ -166,7 +166,7 @@ def load(db, size):
     db.execute(
         """INSERT INTO chunks(artifact_id,offset_chars,start_line,end_line,passage,
                embedding,model,citation_v2,match_terms,match_span,match_version) SELECT ('1'||lpad(n::text,31,'0'))::uuid,offset_chars,start_line,end_line,
-               passage,embedding,%s,true,match_terms,match_span,2 FROM fixture_chunks ORDER BY n,offset_chars""",
+               passage,embedding,%s,true,match_terms,match_span,3 FROM fixture_chunks ORDER BY n,offset_chars""",
         (search.MODEL,),
     )
     db.execute(

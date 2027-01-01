@@ -8,7 +8,8 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # One-off isolated runner for the maintainer's search PR; never route forks here.
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 16 && github.event.pull_request.head.repo.full_name == github.repository && 'call-archive-pr16-isolated' || 'ubuntu-latest' }}
     timeout-minutes: 15
     services:
       postgres:
@@ -26,6 +27,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
         with:
+          version: '0.9.18'
           python-version: '3.13'
       - name: Check release version
         if: startsWith(github.ref, 'refs/tags/v')
